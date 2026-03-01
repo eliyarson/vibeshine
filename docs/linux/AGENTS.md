@@ -19,6 +19,7 @@ For full details on every topic, see **`LEARNINGS.md`**. This file is the quick-
 ## 1. Building on Linux (Arch / CachyOS)
 
 ### Required packages
+
 ```bash
 sudo pacman -S cmake ninja gcc cuda nvidia-utils libva libdrm \
     avahi miniupnpc openssl opus libpulse pipewire libevdev \
@@ -26,6 +27,7 @@ sudo pacman -S cmake ninja gcc cuda nvidia-utils libva libdrm \
 ```
 
 ### Build commands
+
 ```bash
 cd ~/vibeshine-build
 mkdir -p build && cd build
@@ -38,15 +40,17 @@ cmake --install .
 ```
 
 ### After install — set capabilities (required for KMS capture)
+
 ```bash
 sudo setcap cap_sys_admin+p ~/.local/bin/sunshine
 ```
 
 ### Boost 1.89+ patches (already applied on `fix/linux-build-boost-1.89`)
+
 If building on a fresh clone and seeing Boost errors:
 
 | File | Fix |
-|------|-----|
+| ------ | ----- |
 | `src/boost_process_shim.h` | Add `#include <boost/process/v2/stdio.hpp>` and `<boost/process/v2/start_dir.hpp>` |
 | `src/platform/linux/misc.cpp` | `v2::start_dir` → `v2::process_start_dir` |
 | `src/process.cpp` | Wrap `display_helper_integration` in `#ifdef _WIN32` |
@@ -99,31 +103,39 @@ managed pool on Linux 7.1+.
 Vibeshine streams to a **virtual display** on HDMI-A-2 (a physically disconnected port) using a custom EDID loaded by the kernel at boot.
 
 ### How it works
+
 1. A custom EDID binary is embedded in the initramfs
 2. Kernel params `drm.edid_firmware=HDMI-A-2:edid/<file>` + `video=HDMI-A-2:e` force-enable HDMI-A-2 at boot
 3. Sunshine is configured with `output_name = HDMI-A-2`
 4. On client connect, `global_prep_cmd` switches to HDMI-A-2; on disconnect, restores HDMI-A-1
 
 ### EDID files
+
 ```
 /usr/lib/firmware/edid/samsung-q800t-hdmi2.1   # patched: 2560x1600@120 as DTD2
 /usr/lib/firmware/edid/y700-virtual.bin         # same patch applied
 ```
+
 Both are patched from the original Samsung Q800T EDID to replace `2560x1440@120` → `2560x1600@120` (CVT-RB, 552.75 MHz).
 
 ### CRITICAL: Boot parameter persistence (Limine)
+
 **`mkinitcpio -P` wipes custom kernel params from `limine.conf`.**
 The fix is `/etc/kernel/cmdline` — this file is the persistent source for `limine-entry-tool`:
+
 ```
 quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
 ```
+
 After any `mkinitcpio` run, verify: `sudo grep 'cmdline:' /boot/limine.conf | head -2`
 
 ### Display IDs (this machine)
+
 - `HDMI-A-1` connector_id=133 → Physical Samsung LS27A600U, 2560x1440@75Hz
 - `HDMI-A-2` connector_id=140 → Virtual display, 2560x1600@120Hz
 
 ### `/etc/mkinitcpio.conf`
+
 ```
 FILES=(/usr/lib/firmware/edid/samsung-q800t-hdmi2.1)
 ```
@@ -133,6 +145,7 @@ FILES=(/usr/lib/firmware/edid/samsung-q800t-hdmi2.1)
 ## 3. Display Switching on Stream Connect/Disconnect
 
 ### Architecture
+
 ```
 Boot              → ExecStartPre: enable HDMI-A-2, set mode
 Client connects   → global_prep_cmd "do": switch-to-virtual.sh
@@ -141,11 +154,13 @@ Service stops     → ExecStopPost: restore HDMI-A-1
 ```
 
 ### `sunshine.conf` entry
+
 ```ini
 global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual.sh","undo":"/home/$USER/.config/sunshine/scripts/switch-to-physical.sh"}]
 ```
 
 ### Scripts location
+
 ```
 ~/.config/sunshine/scripts/switch-to-virtual.sh
 ~/.config/sunshine/scripts/switch-to-physical.sh
@@ -154,6 +169,7 @@ global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual
 The scripts use `kscreen-doctor` and dynamically look up mode IDs by resolution string (not hardcoded index, since mode IDs can shift between boots).
 
 ### Systemd service override
+
 ```
 ~/.config/systemd/user/sunshine.service.d/override.conf
 ```
@@ -163,6 +179,7 @@ The scripts use `kscreen-doctor` and dynamically look up mode IDs by resolution 
 ## 4. Audio Configuration
 
 ### PipeWire quantum — MUST match Sunshine's frame size
+
 Sunshine reads audio in 5ms frames = **240 samples at 48kHz**.
 Default PipeWire quantum (1024 samples) causes buffer mismatch → crackling.
 
@@ -175,17 +192,21 @@ context.properties = {
     default.clock.max-quantum = 2048
 }
 ```
+
 Verify: `pw-metadata -n settings 2>/dev/null | grep quantum`
 
 ### Use `virtual_sink` not `audio_sink`
+
 ```ini
 # sunshine.conf — Sunshine creates and manages the sink lifecycle
 virtual_sink = sink-sunshine-stereo
 ```
+
 `virtual_sink` → Sunshine creates the null-sink, sets it as default, captures from it, restores on disconnect.
 `audio_sink` → Sunshine captures from an existing sink but doesn't manage it.
 
 ### Audio format
+
 The virtual sink is created as `float32le 2ch 48000Hz` (hardcoded in `src/platform/linux/audio.cpp`).
 PipeWire handles conversion to your physical device format automatically.
 
@@ -284,7 +305,7 @@ avahi-browse -r _nvstream._tcp -t
 ## 8. Known Issues & Workarounds
 
 | Issue | Cause | Fix |
-|-------|-------|-----|
+| ------- | ------- | ----- |
 | Virtual display gone after kernel update | `mkinitcpio` wipes limine.conf params | Create `/etc/kernel/cmdline` with full cmdline |
 | Sunshine uses HDMI-A-1 instead of HDMI-A-2 | HDMI-A-2 not initialized at boot | Check `/proc/cmdline` for `drm.edid_firmware` |
 | Audio crackling on tablet | PipeWire quantum mismatch with Sunshine's 5ms frames | Set quantum=240 in pipewire conf |
@@ -297,7 +318,7 @@ avahi-browse -r _nvstream._tcp -t
 ## 9. Files That Matter
 
 | File | Purpose |
-|------|---------|
+| ------ | --------- |
 | `~/.config/sunshine/sunshine.conf` | Main Sunshine config |
 | `~/.config/systemd/user/sunshine.service.d/override.conf` | Systemd service customization |
 | `~/.config/sunshine/scripts/switch-to-virtual.sh` | Enable virtual display on connect |
@@ -313,7 +334,7 @@ avahi-browse -r _nvstream._tcp -t
 ## 10. System Info (Reference Machine)
 
 | Component | Value |
-|-----------|-------|
+| ----------- | ------- |
 | OS | CachyOS (Arch Linux) |
 | Kernel | linux-cachyos 6.19.5 |
 | GPU | NVIDIA RTX 3080 Ti |

@@ -9,12 +9,13 @@ This document captures all learnings from building and configuring Vibeshine (a 
 ## 1. Build Fixes for Linux (Boost 1.89+)
 
 ### Problem
+
 Vibeshine/Sunshine fails to build on Linux with Boost 1.89+ due to API changes and Windows-only code not properly guarded.
 
 ### Files Modified
 
 | File | Issue | Fix |
-|------|-------|-----|
+| ------ | ------- | ----- |
 | `src/boost_process_shim.h` | Missing Boost.Process v2 headers | Added `#include <boost/process/v2/stdio.hpp>` and `<boost/process/v2/start_dir.hpp>` |
 | `src/platform/linux/misc.cpp` | API rename in Boost 1.89 | Changed `v2::start_dir` → `v2::process_start_dir` |
 | `src/process.cpp` | Windows-only code | Wrapped `display_helper_integration` in `#ifdef _WIN32` |
@@ -24,6 +25,7 @@ Vibeshine/Sunshine fails to build on Linux with Boost 1.89+ due to API changes a
 | `third-party/Simple-Web-Server/CMakeLists.txt` | `boost_system` link error | Removed `boost_system` (header-only in Boost 1.89+) |
 
 ### Build Commands
+
 ```bash
 # Install dependencies (Arch Linux)
 sudo pacman -S cmake ninja gcc cuda nvidia-utils libva libvdpau \
@@ -47,9 +49,11 @@ cmake --install .
 ## 2. Network Configuration
 
 ### Problem
+
 Vibeshine not discoverable on other devices - no video streaming working.
 
 ### Root Causes
+
 1. **UFW Firewall** was blocking required ports
 2. **mDNS** blocked between wired/wireless clients on some routers
 3. **UDP ports** not open for video streaming
@@ -57,7 +61,7 @@ Vibeshine not discoverable on other devices - no video streaming working.
 ### Required Ports
 
 | Port | Protocol | Purpose |
-|------|----------|---------|
+| ------ | ---------- | --------- |
 | 47989 | TCP | GameStream pairing |
 | 47990 | TCP | Web UI (HTTPS) |
 | 47984 | TCP | RTSP |
@@ -68,6 +72,7 @@ Vibeshine not discoverable on other devices - no video streaming working.
 | 5353 | UDP | mDNS/Bonjour discovery |
 
 ### UFW Firewall Rules
+
 ```bash
 # TCP ports
 sudo ufw allow 47989/tcp comment 'Sunshine GameStream'
@@ -89,6 +94,7 @@ sudo ufw reload
 ```
 
 ### Sunshine Configuration (`~/.config/sunshine/sunshine.conf`)
+
 ```ini
 origin_web_ui_allowed = lan
 upnp = on
@@ -99,20 +105,25 @@ upnp = on
 ## 3. KMS Capture Setup (Wayland)
 
 ### Problem
+
 `Error: Failed to gain CAP_SYS_ADMIN` - KMS capture not working on Wayland.
 
 ### Solution
+
 Set capabilities on the Sunshine binary:
+
 ```bash
 sudo setcap cap_sys_admin+p $(readlink -f $(which sunshine))
 ```
 
 Or for custom install:
+
 ```bash
 sudo setcap cap_sys_admin+p ~/.local/bin/sunshine
 ```
 
 ### Alternative: Use sunshine-kms service
+
 The logs recommend using `sunshine-kms` service instead of regular `sunshine` service for KMS capture. Check Sunshine documentation for setup.
 
 ---
@@ -120,23 +131,27 @@ The logs recommend using `sunshine-kms` service instead of regular `sunshine` se
 ## 4. Video Scaling Errors
 
 ### Problem
+
 ```
 Error: Couldn't scale frame: Invalid argument
 Error: Could not convert image
 ```
 
 ### Causes
+
 1. **Resolution mismatch**: Monitor is 2560x1440 but capture is 1920x1080
 2. **DMA-BUF format issues**: XDG portal returning incompatible buffer formats
 3. **Color space conversion errors**: NVENC expecting different format
 
 ### Potential Fixes
+
 1. **Match resolutions**: Set monitor to 1920x1080 or configure Sunshine to capture at native resolution
 2. **Try different capture method**: Switch between XDG Portal, KMS, or NvFBC
 3. **Check NVIDIA driver**: Ensure latest drivers with proper DMA-BUF support
 4. **Set encoder color space**: Configure encoder to match captured format
 
-### In Web UI, check:
+### In Web UI, check
+
 - Video > Encoder: `nvenc`
 - Video > Capture: Try `KMS` or `XDG Portal`
 - Video > Resolution: Match or lower than monitor
@@ -146,6 +161,7 @@ Error: Could not convert image
 ## 5. System Requirements
 
 ### User Groups
+
 ```bash
 # Add user to required groups
 sudo usermod -aG input $USER
@@ -154,6 +170,7 @@ sudo usermod -aG render $USER
 ```
 
 ### Service Setup
+
 ```bash
 # Create systemd override for custom binary
 mkdir -p ~/.config/systemd/user/sunshine.service.d
@@ -174,6 +191,7 @@ systemctl --user start sunshine
 ## 6. mDNS/Avahi Debugging
 
 ### Check Broadcasting
+
 ```bash
 # Check if Sunshine is broadcasting
 avahi-browse -r _nvstream._tcp -t
@@ -185,7 +203,9 @@ avahi-browse -r _nvstream._tcp -t
 ```
 
 ### Manual Connection
+
 If mDNS doesn't work (router blocking), add host manually:
+
 1. Open Moonlight client
 2. Add host: `192.168.x.x`
 3. Pair with PIN from Web UI
@@ -222,7 +242,7 @@ groups $USER | grep -E "input|video|render"
 ## 8. Files Created
 
 | File | Purpose |
-|------|---------|
+| ------ | --------- |
 | `~/setup-sunshine-ufw.sh` | UFW firewall setup script |
 | `~/.config/sunshine/sunshine.conf` | Sunshine configuration |
 | `~/.config/systemd/user/sunshine.service.d/override.conf` | Systemd service override |
@@ -273,18 +293,22 @@ groups $USER | grep -E "input|video|render"
 > of this section documents the legacy forced-EDID method for a physical connector.
 
 ### Problem
+
 Need to stream without physical monitor, or stream while monitor is off.
 
 ### Solution: EDID Virtual Display
+
 Load a custom EDID file via kernel parameters to create a virtual display on an unused video output.
 
 ### Step 1: Find Available Output
+
 ```bash
 for p in /sys/class/drm/*/status; do con=${p%/status}; echo -n "${con#*/card?-}: "; cat $p; done
 # Look for "disconnected" outputs
 ```
 
 ### Step 2: Download EDID File
+
 ```bash
 sudo mkdir -p /usr/lib/firmware/edid
 
@@ -299,7 +323,8 @@ sudo cp /tmp/samsung-q800t-hdmi2.1 /usr/lib/firmware/edid/
 
 ### Step 3: Configure Kernel Parameters
 
-#### For GRUB:
+#### For GRUB
+
 ```bash
 sudo nano /etc/default/grub
 # Add to GRUB_CMDLINE_LINUX:
@@ -308,7 +333,8 @@ drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e
 sudo update-grub
 ```
 
-#### For Limine (CachyOS):
+#### For Limine (CachyOS)
+
 ```bash
 sudo nano /boot/limine.conf
 # Add to cmdline:
@@ -316,6 +342,7 @@ drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e
 ```
 
 ### Step 4: Add EDID to Initramfs
+
 ```bash
 sudo nano /etc/mkinitcpio.conf
 # Add to FILES:
@@ -325,20 +352,25 @@ sudo mkinitcpio -P
 ```
 
 ### Step 5: Configure Sunshine
-In Sunshine Web UI (https://localhost:47990):
+
+In Sunshine Web UI (<https://localhost:47990>):
+
 1. Go to **Configuration > Audio/Video**
 2. Set **Output Name** to the virtual display (e.g., `HDMI-A-2`)
 3. Or edit `~/.config/sunshine/sunshine.conf`:
+
 ```ini
 output_name = HDMI-A-2
 ```
 
 ### Step 6: Reboot
+
 ```bash
 sudo reboot
 ```
 
 ### Verify Virtual Display
+
 ```bash
 # Check if virtual display is detected
 xrandr --query | grep connected
@@ -349,23 +381,28 @@ cat /sys/class/drm/card*/status
 ### Alternative Methods
 
 #### Headless Sway (Dynamic Resolution)
+
 - Runs separate Wayland compositor for streaming
 - Dynamic resolution matching to client
-- See: https://github.com/daaaaan/sunshine-headless-sway
+- See: <https://github.com/daaaaan/sunshine-headless-sway>
 
 #### Dummy Display Script (evtest)
+
 - Automated toggle with physical display
-- See: https://github.com/TheRealHoobi/Sunshine-Dummy-Display-for-linux
+- See: <https://github.com/TheRealHoobi/Sunshine-Dummy-Display-for-linux>
 
 ---
 
 ## 12. Auto-Login Setup (SDDM)
 
 ### Disable Login Screen
+
 ```bash
 sudo nano /etc/sddm.conf
 ```
+
 Add:
+
 ```ini
 [Autologin]
 User=$USER
@@ -377,11 +414,13 @@ Session=plasma
 ## 13. Passwordless Sudo (Optional)
 
 ### Full Passwordless Sudo
+
 ```bash
 echo "$USER ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/$USER
 ```
 
 ### Specific Commands Only
+
 ```bash
 echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/ufw, /usr/bin/setcap, /usr/bin/mkinitcpio" | sudo tee /etc/sudoers.d/sunshine-commands
 ```
@@ -393,7 +432,7 @@ echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/ufw, /usr/bin/setcap, /usr/bin/mkinitcp
 After all steps, you should have:
 
 | Component | Status | Verification |
-|-----------|--------|--------------|
+| ----------- | -------- | -------------- |
 | Vibeshine binary | Installed | `which sunshine` |
 | UDP ports | Open | `sudo ufw status` |
 | CAP_SYS_ADMIN | Set | `getcap $(which sunshine)` |
@@ -403,9 +442,10 @@ After all steps, you should have:
 | Sunshine service | Running | `systemctl --user status sunshine` |
 
 ### Quick Test
+
 1. Open Moonlight on client device
 2. Connect to host (auto-discover or manual IP)
-3. Enter PIN from https://localhost:47990
+3. Enter PIN from <https://localhost:47990>
 4. Stream!
 
 ---
@@ -413,21 +453,25 @@ After all steps, you should have:
 ## 15. Troubleshooting
 
 ### No video received
+
 1. Check UDP ports: `sudo ufw status | grep udp`
 2. Check Sunshine logs: `journalctl --user -u sunshine -f`
 3. Verify virtual display: `xrandr --query`
 
 ### "Failed to gain CAP_SYS_ADMIN"
+
 ```bash
 sudo setcap cap_sys_admin+p $(readlink -f $(which sunshine))
 ```
 
 ### Scaling errors
+
 1. Match Sunshine resolution to virtual display
 2. Try different capture method (KMS vs XDG Portal)
 3. Check NVIDIA driver version
 
 ### Virtual display not detected
+
 1. Verify EDID file in initramfs: `lsinitcpio /boot/initramfs-linux.img | grep edid`
 2. Check kernel parameters: `cat /proc/cmdline`
 3. Try different output port
@@ -438,25 +482,32 @@ sudo setcap cap_sys_admin+p $(readlink -f $(which sunshine))
 ## 16. Boot Parameter Persistence (Limine Bootloader)
 
 ### Problem
+
 On CachyOS/Arch with Limine bootloader, running `mkinitcpio -P` (e.g. after updating EDID in initramfs) triggers `limine-entry-tool`, which **overwrites** `limine.conf` and strips any custom kernel parameters like `drm.edid_firmware` and `video=HDMI-A-2:e`. The virtual display then silently disappears on next boot.
 
 ### Symptom
+
 - `cat /proc/cmdline` is missing `drm.edid_firmware` after reboot
 - HDMI-A-2 no longer appears in `kscreen-doctor -o`
 - Sunshine logs show connector ID 133 (physical) instead of 140 (virtual)
 
 ### Fix: Persist params via `/etc/kernel/cmdline`
+
 `limine-entry-tool` reads `/etc/kernel/cmdline` if it exists, using it as the base for all future `limine.conf` writes.
+
 ```bash
 # Create this file with your full desired cmdline
 sudo tee /etc/kernel/cmdline << 'EOF'
 quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
 EOF
 ```
+
 After this, `mkinitcpio -P` will no longer wipe your custom params.
 
 ### Also fix limine.conf immediately
+
 If params were already wiped, restore them manually before the next reboot:
+
 ```bash
 sudo grep -n 'cmdline:' /boot/limine.conf | head -5
 # Edit lines for your main boot entries (not snapshot entries)
@@ -469,9 +520,11 @@ sudo nano /boot/limine.conf
 ## 17. Custom EDID Resolution (Patching Binary EDID)
 
 ### Problem
+
 The stock Samsung Q800T EDID (used for virtual display) only advertises `2560x1440@120` as its highest non-4K mode. Streaming to a Lenovo Y700 tablet (native `2560x1600`) meant the virtual display never offered that resolution.
 
 ### Solution: Patch the EDID binary
+
 The EDID DTD (Detailed Timing Descriptor) is an 18-byte structure. Replace the `2560x1440@120` DTD with a `2560x1600@120` CVT Reduced Blanking entry:
 
 ```python
@@ -501,14 +554,16 @@ open('/usr/lib/firmware/edid/samsung-q800t-hdmi2.1', 'wb').write(data)
 After patching, regenerate initramfs: `sudo mkinitcpio -P`
 
 ### Key numbers
+
 | Field | Value |
-|-------|-------|
+| ------- | ------- |
 | Pixel clock | 552.75 MHz (fits in EDID 1.3's 655 MHz max) |
 | CVT modeline | `552.75 2560 2608 2640 2720 1600 1603 1609 1694 +hsync -vsync` |
 | Old DTD hex | `6fc200a0a0a0555030203500501d7400001a` |
 | New DTD hex | `ebd700a0a0405e6030203600501d7400001a` |
 
 ### Verify
+
 ```bash
 edid-decode /usr/lib/firmware/edid/samsung-q800t-hdmi2.1 2>/dev/null | grep 'DTD 2'
 # Expected: DTD 2:  2560x1600  119.96 Hz  16:10   203.217 kHz    552.750000 MHz
@@ -519,6 +574,7 @@ edid-decode /usr/lib/firmware/edid/samsung-q800t-hdmi2.1 2>/dev/null | grep 'DTD
 ## 18. Virtual Display Switching: global_prep_cmd vs ExecStartPre
 
 ### Architecture
+
 There are two distinct moments to switch displays:
 
 | Moment | Mechanism | Use |
@@ -529,15 +585,18 @@ There are two distinct moments to switch displays:
 Both are needed. `ExecStartPre` ensures HDMI-A-2 is active when Sunshine starts and scans displays. `global_prep_cmd` handles the per-stream lifecycle.
 
 ### global_prep_cmd format
+
 ```ini
 # sunshine.conf
 global_prep_cmd = [{"do":"/path/to/switch-to-virtual.sh","undo":"/path/to/switch-to-physical.sh"}]
 ```
+
 - `do` runs when a client **connects** (before stream starts)
 - `undo` runs when the **last client disconnects** (after stream ends)
 - If `do` exits non-zero, stream is aborted
 
 ### switch-to-virtual.sh
+
 ```bash
 #!/bin/bash
 export WAYLAND_DISPLAY=wayland-0
@@ -556,6 +615,7 @@ fi
 ```
 
 ### switch-to-physical.sh
+
 ```bash
 #!/bin/bash
 export WAYLAND_DISPLAY=wayland-0
@@ -567,6 +627,7 @@ kscreen-doctor "output.HDMI-A-1.enable" "output.HDMI-A-1.primary" "output.HDMI-A
 ```
 
 ### systemd override
+
 ```ini
 # ~/.config/systemd/user/sunshine.service.d/override.conf
 [Service]
@@ -582,6 +643,7 @@ ExecStopPost=/bin/bash -c 'export WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run
 ## 19. Audio Crackling Fix: PipeWire Quantum Mismatch
 
 ### Root Cause
+
 Vibeshine reads audio using PulseAudio's `pa_simple` API with `fragsize = frame_size * channels * sizeof(float)`.
 
 - Sunshine's audio frame size = `packetDuration * sampleRate / 1000` = `5ms * 48000 / 1000` = **240 samples**
@@ -590,6 +652,7 @@ Vibeshine reads audio using PulseAudio's `pa_simple` API with `fragsize = frame_
 - This misalignment causes timing jitter and buffer underruns → **crackling artifacts**
 
 ### Fix: Set PipeWire quantum to 240
+
 ```bash
 mkdir -p ~/.config/pipewire/pipewire.conf.d
 cat > ~/.config/pipewire/pipewire.conf.d/99-sunshine-audio.conf << 'EOF'
@@ -605,6 +668,7 @@ systemctl --user restart pipewire pipewire-pulse
 ```
 
 ### Verify
+
 ```bash
 pw-metadata -n settings 2>/dev/null | grep quantum
 # Expected: clock.quantum = '240'
@@ -615,26 +679,32 @@ pw-metadata -n settings 2>/dev/null | grep quantum
 ## 20. Audio Config: virtual_sink vs audio_sink
 
 ### Difference
+
 | Setting | Behaviour |
 |---------|-----------|
 | `audio_sink = <name>` | Capture from an existing sink's monitor. Host audio is NOT muted. You manage the sink yourself. |
 | `virtual_sink = <name>` | Sunshine creates the virtual null-sink, sets it as system default, captures from its monitor, and restores host audio on disconnect. |
 
 ### Recommendation: use `virtual_sink`
+
 ```ini
 # ~/.config/sunshine/sunshine.conf
 virtual_sink = sink-sunshine-stereo
 ```
+
 Sunshine will create `sink-sunshine-stereo` (float32le, 2ch, 48kHz) via PulseAudio's `module-null-sink` and manage its lifecycle. No manual sink setup needed.
 
 ### How Vibeshine creates the sink (source reference)
+
 In `src/platform/linux/audio.cpp`:
+
 ```cpp
 // Format: PA_SAMPLE_FLOAT32, 48000 Hz, 2ch (stereo) or 6/8ch (surround)
 pa_sample_spec ss {PA_SAMPLE_FLOAT32, sample_rate, (std::uint8_t) channels};
 // fragsize matches Sunshine's frame size exactly
 pa_buffer_attr pa_attr = { .fragsize = uint32_t(frame_size * channels * sizeof(float)) };
 ```
+
 The virtual sink runs at `float32le` — PipeWire handles format conversion to your physical audio device automatically.
 
 ---
@@ -642,12 +712,14 @@ The virtual sink runs at `float32le` — PipeWire handles format conversion to y
 ## 21. CUDA Build on Arch Linux
 
 ### Install CUDA
+
 ```bash
 sudo pacman -S cuda
 # CUDA installs to /opt/cuda
 ```
 
 ### Build with CUDA
+
 ```bash
 cmake .. \
   -DCMAKE_INSTALL_PREFIX=~/.local \
@@ -657,12 +729,14 @@ cmake --build . --parallel
 ```
 
 ### Verify CUDA symbols in binary
+
 ```bash
 nm ~/.local/bin/sunshine | grep -i cuda | head -5
 # Should show CUDA symbols if compiled correctly
 ```
 
 ### Set capabilities after install
+
 ```bash
 sudo setcap cap_sys_admin+p ~/.local/bin/sunshine
 # Verify
@@ -677,12 +751,14 @@ getcap ~/.local/bin/sunshine
 ### System Setup Summary (Arch Linux / CachyOS, NVIDIA, Wayland/KDE)
 
 #### Hardware
+
 - Host GPU: NVIDIA RTX 3080 Ti, Driver 590.48.01
 - Physical monitor: Samsung LS27A600U (HDMI-A-1), 2560x1440@75Hz
 - Virtual display: HDMI-A-2 (via EDID firmware), 2560x1600@120Hz
 - Streaming target: Lenovo Y700 tablet, 2560x1600, 120Hz
 
 #### `~/.config/sunshine/sunshine.conf`
+
 ```ini
 # Network
 origin_web_ui_allowed = lan
@@ -716,11 +792,13 @@ global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual
 ```
 
 #### `/etc/kernel/cmdline` (persistent boot params)
+
 ```
 quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<UUID>
 ```
 
 #### `~/.config/pipewire/pipewire.conf.d/99-sunshine-audio.conf`
+
 ```ini
 context.properties = {
     default.clock.rate = 48000
@@ -731,6 +809,7 @@ context.properties = {
 ```
 
 #### `/etc/mkinitcpio.conf` (EDID in initramfs)
+
 ```
 FILES=(/usr/lib/firmware/edid/samsung-q800t-hdmi2.1)
 ```
