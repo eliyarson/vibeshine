@@ -243,6 +243,13 @@ namespace confighttp {
   bool read_helper_log(const std::string &source, std::string &out);
 #endif
 
+#ifdef __linux__
+  // Forward declarations for Heroic handlers implemented in confighttp_heroic.cpp
+  void getHeroicStatus(std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> request);
+  void getHeroicGames(std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> request);
+  void postHeroicForceSync(std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> request);
+#endif
+
   enum class op_e {
     ADD,  ///< Add client
     REMOVE  ///< Remove client
@@ -2577,7 +2584,6 @@ namespace confighttp {
     send_response(response, output);
   }
 
-
   /**
    * @brief Get an application's image.
    * @param response The HTTP response object.
@@ -3359,7 +3365,6 @@ namespace confighttp {
   void listSessions(resp_https_t response, req_https_t request);
   void revokeSession(resp_https_t response, req_https_t request);
 
-
   /**
    * @brief Get ViGEmBus driver version and installation status.
    * @param response The HTTP response object.
@@ -3583,6 +3588,11 @@ namespace confighttp {
     register_api_route("^/api/logs/export$", "GET", downloadPlayniteLogs);
     register_api_route("^/api/logs/export_crash/manifest$", "GET", getCrashBundleManifest);
     register_api_route("^/api/logs/export_crash$", "GET", downloadCrashBundle);
+#endif
+#ifdef __linux__
+    register_api_route("^/api/heroic/status$", "GET", getHeroicStatus);
+    register_api_route("^/api/heroic/games$", "GET", getHeroicGames);
+    register_api_route("^/api/heroic/force_sync$", "POST", postHeroicForceSync);
 #endif
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;

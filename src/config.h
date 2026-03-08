@@ -17,6 +17,11 @@
 #include "nvenc/nvenc_config.h"
 
 namespace config {
+  struct id_name_t {
+    std::string id;
+    std::string name;
+  };
+
   // track modified config options
   inline std::unordered_map<std::string, std::string> modified_config_settings;
   // when a stream is active, we defer some settings until all sessions end

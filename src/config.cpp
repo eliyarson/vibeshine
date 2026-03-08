@@ -26,6 +26,7 @@
 
 // local includes
 #include "config.h"
+#include "config_heroic.h"
 #include "config_playnite.h"
 #include "display_device.h"
 #include "display_helper_integration.h"
@@ -1705,6 +1706,9 @@ namespace config {
 
     // Apply Playnite-specific configuration keys
     config::apply_playnite(vars);
+
+    // Apply Heroic-specific configuration keys
+    config::apply_heroic(vars);
 
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {

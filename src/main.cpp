@@ -32,6 +32,10 @@
   #include "src/platform/windows/virtual_display_cleanup.h"
 #endif
 
+#ifdef __linux__
+  #include "src/platform/linux/heroic_integration.h"
+#endif
+
 extern "C" {
 #include "rswrapper.h"
 }
@@ -438,6 +442,11 @@ int main(int argc, char *argv[]) {
 #ifdef _WIN32
   // Start Playnite integration (IPC + handlers)
   auto playnite_integration_guard = platf::playnite::start();
+#endif
+
+#ifdef __linux__
+  // Start Heroic integration (file watcher + auto-sync)
+  auto heroic_integration_guard = platf::heroic::start();
 #endif
 
   std::unique_ptr<platf::deinit_t> mDNS;

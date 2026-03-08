@@ -4,16 +4,13 @@
  */
 #pragma once
 
+#include "config.h"
+
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace config {
-
-  struct id_name_t {
-    std::string id;
-    std::string name;
-  };
 
   struct playnite_t {
     // Enabled flag removed; integration manager always runs (server up when plugin installed)
