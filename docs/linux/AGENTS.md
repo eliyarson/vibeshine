@@ -100,18 +100,20 @@ The setup below records this repository's older Linux 6.19 reference host. It re
 physical dummy connector or a kernel that cannot run `vibeshine_drm`, but it is not required for the
 managed pool on Linux 7.1+.
 
-Vibeshine streams to a **virtual display** on HDMI-A-2 (a physically disconnected port) using a custom EDID loaded by the kernel at boot.
+Vibeshine streams headlessly from `HDMI-A-2` using a dummy plug plus a custom EDID override loaded by the kernel at boot.
 
 ### How it works
 
-1. A custom EDID binary is embedded in the initramfs
-2. Kernel params `drm.edid_firmware=HDMI-A-2:edid/<file>` + `video=HDMI-A-2:e` force-enable HDMI-A-2 at boot
+1. A dummy plug on `HDMI-A-2` gives NVIDIA/KWin a stable connected signal
+2. A custom EDID binary is embedded in the initramfs and applied with `drm.edid_firmware=HDMI-A-2:edid/<file>`
 3. Sunshine is configured with `output_name = HDMI-A-2`
-4. On client connect, `global_prep_cmd` switches to HDMI-A-2; on disconnect, restores HDMI-A-1
+4. Optional `global_prep_cmd` hooks can switch displays, but the dummy plug makes headless boot reliable by itself
+
+Do not add `video=HDMI-A-2:e` on this machine: it triggered KWin framebuffer failures. Also avoid `video=HDMI-A-1:e`, which created a ghost `HDMI-A-1` display at `1024x768`.
 
 ### EDID files
 
-```
+```text
 /usr/lib/firmware/edid/samsung-q800t-hdmi2.1   # patched: 2560x1600@120 as DTD2
 /usr/lib/firmware/edid/y700-virtual.bin         # same patch applied
 ```
@@ -123,8 +125,8 @@ Both are patched from the original Samsung Q800T EDID to replace `2560x1440@120`
 **`mkinitcpio -P` wipes custom kernel params from `limine.conf`.**
 The fix is `/etc/kernel/cmdline` — this file is the persistent source for `limine-entry-tool`:
 
-```
-quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
+```text
+quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
 ```
 
 After any `mkinitcpio` run, verify: `sudo grep 'cmdline:' /boot/limine.conf | head -2`
@@ -132,11 +134,11 @@ After any `mkinitcpio` run, verify: `sudo grep 'cmdline:' /boot/limine.conf | he
 ### Display IDs (this machine)
 
 - `HDMI-A-1` connector_id=133 → Physical Samsung LS27A600U, 2560x1440@75Hz
-- `HDMI-A-2` connector_id=140 → Virtual display, 2560x1600@120Hz
+- `HDMI-A-2` connector_id=140 → Dummy-plug display with custom EDID, 2560x1600@120Hz
 
 ### `/etc/mkinitcpio.conf`
 
-```
+```bash
 FILES=(/usr/lib/firmware/edid/samsung-q800t-hdmi2.1)
 ```
 
@@ -146,7 +148,7 @@ FILES=(/usr/lib/firmware/edid/samsung-q800t-hdmi2.1)
 
 ### Architecture
 
-```
+```text
 Boot              → ExecStartPre: enable HDMI-A-2, set mode
 Client connects   → global_prep_cmd "do": switch-to-virtual.sh
 Client disconnects → global_prep_cmd "undo": switch-to-physical.sh
@@ -161,7 +163,7 @@ global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual
 
 ### Scripts location
 
-```
+```text
 ~/.config/sunshine/scripts/switch-to-virtual.sh
 ~/.config/sunshine/scripts/switch-to-physical.sh
 ```
@@ -170,7 +172,7 @@ The scripts use `kscreen-doctor` and dynamically look up mode IDs by resolution 
 
 ### Systemd service override
 
-```
+```text
 ~/.config/systemd/user/sunshine.service.d/override.conf
 ```
 
@@ -222,7 +224,7 @@ origin_web_ui_allowed = lan
 upnp = on
 
 # Display
-output_name = HDMI-A-2          # Virtual display connector name
+output_name = HDMI-A-2          # Stable connector name for the dummy-plug target
 adapter_name = /dev/dri/renderD128
 
 # FPS
@@ -247,6 +249,10 @@ max_bitrate = 80000
 # Display switching
 global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual.sh","undo":"/home/$USER/.config/sunshine/scripts/switch-to-physical.sh"}]
 ```
+
+Linux KMS accepts stable connector names such as `HDMI-A-2` directly. Prefer
+connector names over numeric monitor indices because KDE/driver ordering can
+change across boots.
 
 ---
 
@@ -324,7 +330,7 @@ avahi-browse -r _nvstream._tcp -t
 | `~/.config/sunshine/scripts/switch-to-virtual.sh` | Enable virtual display on connect |
 | `~/.config/sunshine/scripts/switch-to-physical.sh` | Restore physical display on disconnect |
 | `~/.config/pipewire/pipewire.conf.d/99-sunshine-audio.conf` | PipeWire quantum tuning |
-| `/etc/kernel/cmdline` | Persistent kernel boot params (Limine) |
+| `/etc/default/limine` or `/etc/kernel/cmdline` | Persistent kernel boot params (Limine) |
 | `/usr/lib/firmware/edid/samsung-q800t-hdmi2.1` | Patched EDID (2560x1600@120 as DTD2) |
 | `/etc/mkinitcpio.conf` | Must include EDID in `FILES=` |
 | `~/vibeshine-build/LEARNINGS.md` | Full detailed learnings log |
@@ -345,5 +351,5 @@ avahi-browse -r _nvstream._tcp -t
 | Init system | systemd |
 | Audio | PipeWire 1.4.10 (PulseAudio compat) |
 | Physical monitor | HDMI-A-1, Samsung LS27A600U, 2560x1440@75Hz |
-| Virtual display | HDMI-A-2, 2560x1600@120Hz (EDID firmware) |
+| Dummy plug target | HDMI-A-2, 2560x1600@120Hz (custom EDID override) |
 | Streaming target | Lenovo Y700 tablet, 2560x1600, 120Hz |

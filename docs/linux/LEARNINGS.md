@@ -296,9 +296,15 @@ groups $USER | grep -E "input|video|render"
 
 Need to stream without physical monitor, or stream while monitor is off.
 
-### Solution: EDID Virtual Display
+### Solution: Dummy Plug + EDID Override
 
-Load a custom EDID file via kernel parameters to create a virtual display on an unused video output.
+The reliable solution on this NVIDIA + KDE Wayland machine is a hybrid setup:
+
+1. A dummy plug on `HDMI-A-2` provides the physical connected signal
+2. `drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1` overrides the dummy plug's capabilities
+3. Sunshine targets `output_name = HDMI-A-2`
+
+This matters because the dummy plug alone may not advertise the desired modes, while the custom Samsung EDID does.
 
 ### Step 1: Find Available Output
 
@@ -328,7 +334,7 @@ sudo cp /tmp/samsung-q800t-hdmi2.1 /usr/lib/firmware/edid/
 ```bash
 sudo nano /etc/default/grub
 # Add to GRUB_CMDLINE_LINUX:
-drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e
+drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1
 
 sudo update-grub
 ```
@@ -336,10 +342,14 @@ sudo update-grub
 #### For Limine (CachyOS)
 
 ```bash
-sudo nano /boot/limine.conf
-# Add to cmdline:
-drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e
+sudo nano /etc/default/limine
+# Keep the EDID override:
+KERNEL_CMDLINE[default]+=drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1
 ```
+
+Do not add `video=HDMI-A-2:e` on this machine. It triggered KWin
+`GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT` failures. Also avoid `video=HDMI-A-1:e`,
+which created a ghost `HDMI-A-1` display at `1024x768`.
 
 ### Step 4: Add EDID to Initramfs
 
@@ -437,7 +447,7 @@ After all steps, you should have:
 | UDP ports | Open | `sudo ufw status` |
 | CAP_SYS_ADMIN | Set | `getcap $(which sunshine)` |
 | User groups | Added | `groups $USER` |
-| Virtual display | Configured | `xrandr --query` |
+| Dummy-plug display | Configured | `xrandr --query` |
 | Auto-login | Enabled | `/etc/sddm.conf` |
 | Sunshine service | Running | `systemctl --user status sunshine` |
 
@@ -483,7 +493,7 @@ sudo setcap cap_sys_admin+p $(readlink -f $(which sunshine))
 
 ### Problem
 
-On CachyOS/Arch with Limine bootloader, running `mkinitcpio -P` (e.g. after updating EDID in initramfs) triggers `limine-entry-tool`, which **overwrites** `limine.conf` and strips any custom kernel parameters like `drm.edid_firmware` and `video=HDMI-A-2:e`. The virtual display then silently disappears on next boot.
+On CachyOS/Arch with Limine bootloader, running `mkinitcpio -P` (e.g. after updating EDID in initramfs) or kernel package hooks can trigger `limine-entry-tool`, which **overwrites** `limine.conf` and strips custom kernel parameters unless they are stored in the persistent source config.
 
 ### Symptom
 
@@ -491,28 +501,36 @@ On CachyOS/Arch with Limine bootloader, running `mkinitcpio -P` (e.g. after upda
 - HDMI-A-2 no longer appears in `kscreen-doctor -o`
 - Sunshine logs show connector ID 133 (physical) instead of 140 (virtual)
 
-### Fix: Persist params via `/etc/kernel/cmdline`
+### Fix: Use `/etc/default/limine` (Recommended)
 
-`limine-entry-tool` reads `/etc/kernel/cmdline` if it exists, using it as the base for all future `limine.conf` writes.
+Create or edit `/etc/default/limine` with `KERNEL_CMDLINE[default]+=` to append params:
 
 ```bash
-# Create this file with your full desired cmdline
-sudo tee /etc/kernel/cmdline << 'EOF'
-quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
+sudo tee /etc/default/limine << 'EOF'
+ESP_PATH="/boot"
+KERNEL_CMDLINE[default]+="quiet nowatchdog splash rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>"
+KERNEL_CMDLINE[default]+=drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1
+BOOT_ORDER="*, *lts, *fallback, Snapshots"
 EOF
 ```
 
-After this, `mkinitcpio -P` will no longer wipe your custom params.
+**Key:** Use `+=` to append, not `=` which replaces the entire cmdline.
 
-### Also fix limine.conf immediately
+Current working state on this machine:
 
-If params were already wiped, restore them manually before the next reboot:
+- keep `drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1`
+- do not use `video=HDMI-A-2:e`
+- do not use `video=HDMI-A-1:e`
+- rely on the dummy plug for the actual connected signal on `HDMI-A-2`
+
+### Alternative: `/etc/kernel/cmdline`
+
+`limine-entry-tool` also reads `/etc/kernel/cmdline` if it exists:
 
 ```bash
-sudo grep -n 'cmdline:' /boot/limine.conf | head -5
-# Edit lines for your main boot entries (not snapshot entries)
-sudo nano /boot/limine.conf
-# Add: drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e
+sudo tee /etc/kernel/cmdline << 'EOF'
+quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 rw rootflags=subvol=/@ root=UUID=<YOUR-UUID>
+EOF
 ```
 
 ---
@@ -754,7 +772,7 @@ getcap ~/.local/bin/sunshine
 
 - Host GPU: NVIDIA RTX 3080 Ti, Driver 590.48.01
 - Physical monitor: Samsung LS27A600U (HDMI-A-1), 2560x1440@75Hz
-- Virtual display: HDMI-A-2 (via EDID firmware), 2560x1600@120Hz
+- Dummy plug target: HDMI-A-2 with custom Samsung EDID override, 2560x1600@120Hz
 - Streaming target: Lenovo Y700 tablet, 2560x1600, 120Hz
 
 #### `~/.config/sunshine/sunshine.conf`
@@ -791,10 +809,13 @@ max_bitrate = 80000
 global_prep_cmd = [{"do":"/home/$USER/.config/sunshine/scripts/switch-to-virtual.sh","undo":"/home/$USER/.config/sunshine/scripts/switch-to-physical.sh"}]
 ```
 
-#### `/etc/kernel/cmdline` (persistent boot params)
+#### `/etc/default/limine` (persistent boot params)
 
-```
-quiet nowatchdog splash drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1 video=HDMI-A-2:e rw rootflags=subvol=/@ root=UUID=<UUID>
+```bash
+ESP_PATH="/boot"
+KERNEL_CMDLINE[default]+="quiet nowatchdog splash rw rootflags=subvol=/@ root=UUID=<UUID>"
+KERNEL_CMDLINE[default]+=drm.edid_firmware=HDMI-A-2:edid/samsung-q800t-hdmi2.1
+BOOT_ORDER="*, *lts, *fallback, Snapshots"
 ```
 
 #### `~/.config/pipewire/pipewire.conf.d/99-sunshine-audio.conf`
