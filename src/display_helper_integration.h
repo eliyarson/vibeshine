@@ -98,14 +98,16 @@ namespace display_helper_integration {
   }
 
   inline std::string enumerate_devices_json(
-    [[maybe_unused]] display_device::DeviceEnumerationDetail detail = display_device::DeviceEnumerationDetail::Minimal
+    display_device::DeviceEnumerationDetail detail = display_device::DeviceEnumerationDetail::Minimal
   ) {
+    (void) detail;
     return "[]";
   }
 
   inline std::optional<display_device::EnumeratedDeviceList> enumerate_devices(
-    [[maybe_unused]] display_device::DeviceEnumerationDetail detail = display_device::DeviceEnumerationDetail::Minimal
+    display_device::DeviceEnumerationDetail detail = display_device::DeviceEnumerationDetail::Minimal
   ) {
+    (void) detail;
     return std::nullopt;
   }
 }  // namespace display_helper_integration
