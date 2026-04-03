@@ -221,6 +221,7 @@ TEST(PlayniteAutosync_Reconcile, AutoRemoveUninstalledHonorsFlag) {
   nlohmann::json entry;
   entry["playnite-id"] = "A";
   entry["playnite-managed"] = "auto";
+  entry["uuid"] = "test-uuid";
   root["apps"].push_back(entry);
   std::vector<Game> all {G("A", "2025-01-01T00:00:00Z", false)};
   bool changed = false;

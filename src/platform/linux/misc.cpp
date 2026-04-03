@@ -9,6 +9,7 @@
 #endif
 
 // standard includes
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -346,7 +347,21 @@ namespace platf {
       stdio.err = nullptr;
     }
 
-    auto env_init = env.to_process_environment();
+    bp::environment effective_env = env;
+    bool has_path = false;
+    for (const auto &entry : effective_env) {
+      if (entry.get_name() == "PATH") {
+        has_path = !entry.to_string().empty();
+        break;
+      }
+    }
+    if (!has_path) {
+      if (const char *path = std::getenv("PATH"); path && *path) {
+        effective_env["PATH"] = path;
+      }
+    }
+
+    auto env_init = effective_env.to_process_environment();
     boost::asio::system_executor exec;
 
     try {
