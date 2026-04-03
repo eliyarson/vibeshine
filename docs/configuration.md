@@ -1602,6 +1602,83 @@ Terminate request. The original game client is unaffected. The default is
     </tr>
 </table>
 
+### dd_paused_virtual_display_timeout_secs
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Optional timeout in seconds while a session is paused and display revert-on-disconnect is disabled.
+            Set this to 0 to keep the current behavior and never auto-remove the virtual display while paused.
+            @warning{Removing a virtual display while a game is still running can cause crashes regardless of trigger.}
+            @note{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}0@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            dd_paused_virtual_display_timeout_secs = 300
+            @endcode</td>
+    </tr>
+</table>
+
+### dd_wa_hdr_toggle
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Legacy high-contrast HDR workaround toggle for virtual display sessions.
+            When enabled, Sunshine may toggle HDR off and back on again to correct incorrect HDR colours.
+            Prefer <code>dd_wa_hdr_toggle_delay</code> when you need this workaround.
+            @note{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}false@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            dd_wa_hdr_toggle = true
+            @endcode</td>
+    </tr>
+</table>
+
+### dd_wa_hdr_toggle_delay
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Delay in milliseconds used by the HDR toggle workaround.
+            If set to 0, the workaround is disabled. Values between 0 and 3000 make Sunshine turn HDR off,
+            wait for the specified duration, then turn HDR back on.
+            @warning{Only use this if you actually see HDR colour issues because it directly increases stream startup time.}
+            @note{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}0@endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-3000</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            dd_wa_hdr_toggle_delay = 500
+            @endcode</td>
+    </tr>
+</table>
+
 ### dd_always_restore_from_golden
 
 <table>
@@ -2781,6 +2858,30 @@ Terminate request. The original game client is unaffected. The default is
         <td>Example</td>
         <td colspan="2">@code{}
             lossless_scaling_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\LosslessScaling.exe"
+            @endcode</td>
+    </tr>
+</table>
+
+### lossless_scaling_legacy_auto_detect
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Use the legacy timer-based Lossless Scaling auto-detection flow instead of the hotkey-based method.
+            This exists as a compatibility fallback when the preferred hotkey integration fails.
+            @warning{Not recommended unless the newer hotkey method does not work, because detection can be less reliable.}
+            @note{Applies to Windows only.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}false@endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            lossless_scaling_legacy_auto_detect = true
             @endcode</td>
     </tr>
 </table>
