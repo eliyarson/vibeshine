@@ -44,6 +44,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
+#include "stream.h"
 #include "sync.h"
 #include "video.h"
 #include "video_encoder_probe_policy.h"
@@ -6621,6 +6622,22 @@ namespace video {
 
   int probe_encoders() {
     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
+
+    // Wait for active sessions to finish cleanup before probing encoders. This
+    // prevents asynchronous encoder teardown from racing new initialization.
+    constexpr auto session_cleanup_wait_timeout = std::chrono::seconds(15);
+    constexpr auto session_cleanup_poll_interval = std::chrono::milliseconds(50);
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (stream::session::running_sessions.load(std::memory_order_acquire) > 0) {
+      if (std::chrono::steady_clock::now() - wait_start > session_cleanup_wait_timeout) {
+        BOOST_LOG(warning) << "Encoder probe: timed out waiting for "sv
+                           << stream::session::running_sessions.load(std::memory_order_relaxed)
+                           << " session(s) to finish cleanup"sv;
+        break;
+      }
+      std::this_thread::sleep_for(session_cleanup_poll_interval);
+    }
+
     const auto probe_target = resolve_probe_target();
     const auto &required_adapter = probe_target.required_adapter;
     const auto cache_key = build_probe_cache_key(&probe_target);
