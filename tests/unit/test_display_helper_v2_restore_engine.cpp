@@ -14,6 +14,7 @@
   #include "src/platform/windows/display_helper_v2/snapshot_codec.h"
   #include "src/platform/windows/display_helper_v2/topology_policy.h"
 
+  #include <algorithm>
   #include <chrono>
   #include <functional>
 
@@ -76,6 +77,26 @@ TEST(DisplayHelperV2Codec, CanonicalTopologyEquality) {
   auto c = make_snapshot({{"A", "B"}, {"C"}});  // different grouping
   c.m_primary_device = a.m_primary_device;
   EXPECT_FALSE(codec::equal_snapshots_strict(a, c));
+}
+
+TEST(DisplayHelperV2Codec, StrictSnapshotModeComparisonUsesExactRefreshFrequencies) {
+  const auto baseline = make_snapshot({{"A"}});
+
+  auto equivalent = baseline;
+  equivalent.m_modes.at("A").m_refresh_rate = display_device::Rational {120, 2};
+  EXPECT_TRUE(codec::equal_snapshots_strict(baseline, equivalent));
+
+  auto different_rate = baseline;
+  different_rate.m_modes.at("A").m_refresh_rate = display_device::Rational {120, 1};
+  EXPECT_FALSE(codec::equal_snapshots_strict(baseline, different_rate));
+
+  auto fractional_rate = baseline;
+  fractional_rate.m_modes.at("A").m_refresh_rate = display_device::Rational {60000, 1001};
+  EXPECT_FALSE(codec::equal_snapshots_strict(baseline, fractional_rate));
+
+  auto invalid_rate = baseline;
+  invalid_rate.m_modes.at("A").m_refresh_rate = display_device::Rational {60, 0};
+  EXPECT_FALSE(codec::equal_snapshots_strict(baseline, invalid_rate));
 }
 
 TEST(DisplayHelperV2Codec, SignatureIsOrderIndependent) {
@@ -633,6 +654,31 @@ TEST(DisplayHelperV2RecoveryEngine, PrefersGoldenWhenCurrentMissing) {
   EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
 }
 
+TEST(DisplayHelperV2RecoveryEngine, PreviousSuccessRetainsUnconfirmedCurrentSnapshot) {
+  RecoveryHarness harness;
+  harness.add_device("CURRENT");
+  harness.add_device("PREVIOUS");
+
+  const auto current = make_snapshot({{"CURRENT"}});
+  const auto previous = make_snapshot({{"PREVIOUS"}});
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, current));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Previous, previous));
+  harness.display.current = make_snapshot({{"OTHER"}});
+  harness.display.ineffective_ids.insert("CURRENT");
+
+  const auto outcome = harness.recovery.run(harness.cancellation.token());
+
+  EXPECT_TRUE(outcome.success);
+  ASSERT_TRUE(outcome.snapshot.has_value());
+  EXPECT_EQ(EngineDisplayFake::first_id(*outcome.snapshot), "PREVIOUS");
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
+  EXPECT_TRUE(codec::equal_snapshots_strict(
+    harness.storage.load(display_helper::v2::SnapshotTier::Current).value(), current));
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
+  EXPECT_TRUE(codec::equal_snapshots_strict(
+    harness.storage.load(display_helper::v2::SnapshotTier::Previous).value(), previous));
+}
+
 // A usable session fallback is only a bootstrap state. The configured golden
 // snapshot remains authoritative until every baseline device can be restored.
 TEST(DisplayHelperV2RecoveryEngine, GoldenFirstKeepsCompleteBaselinePendingAfterRepeatedFallbacks) {
@@ -692,164 +738,110 @@ TEST(DisplayHelperV2RecoveryEngine, KeepsGoldenPendingWhenBaselineDeviceIsMissin
   EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
 }
 
-// --- rotation reassert on the matching fast path (Vibepollo #406 class) ---
-
-// The OS can report a fully matching layout while the driver's pointer
-// transform is stale; a confirmed match with a non-default rotation must force
-// a same-value rotation refresh without touching topology or settings.
-TEST(DisplayHelperV2RecoveryEngine, ReassertsNonDefaultRotationOnMatchingFastPath) {
+// Powered-off monitors can reappear while short recovery polls repeatedly
+// restore a usable primary-only session snapshot. That fallback must not renew
+// a cooldown that prevents the configured complete golden baseline from landing.
+TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturningMonitorDuringSessionCooldown) {
   RecoveryHarness harness;
   harness.add_device("A");
+  harness.state.always_restore_from_golden.store(true);
+
+  auto golden = make_snapshot({{"A"}, {"B"}});
+  golden.m_origins["B"] = display_device::Point {1920, 0};
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, golden));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, make_snapshot({{"A"}})));
+  harness.display.current = make_snapshot({{"X"}});
+
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
+    harness.clock.advance(std::chrono::seconds(5));
+  }
+  ASSERT_NE(harness.state.last_session_restore_success_ms.load(), 0);
+
   harness.add_device("B");
-
-  auto baseline = make_snapshot({{"A"}, {"B"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 270}, {"B", 0}}));
-
-  harness.display.current = make_snapshot({{"B"}, {"A"}});
-  harness.display.current.m_primary_device = baseline.m_primary_device;
-
   const auto outcome = harness.recovery.run(harness.cancellation.token());
+  ASSERT_TRUE(outcome.success);
+  ASSERT_TRUE(outcome.snapshot);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
+  EXPECT_EQ(harness.display.current.m_origins.at("B").m_x, golden.m_origins.at("B").m_x);
+  EXPECT_EQ(harness.display.current.m_origins.at("B").m_y, golden.m_origins.at("B").m_y);
+  EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), 0u);
+  EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
+  EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
+}
 
-  EXPECT_TRUE(outcome.success);
+// A pending golden-first request must retry the authoritative baseline as
+// soon as its missing monitor returns, even after a recent usable fallback.
+TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturnedBaselineAfterRecentSessionFallback) {
+  RecoveryHarness harness;
+  harness.add_device("A");
+  harness.state.always_restore_from_golden.store(true);
+  const auto session = make_snapshot({{"A"}});
+  const auto golden = make_snapshot({{"A"}, {"B"}});
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, session));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, golden));
+  harness.display.current = session;
+
+  const auto fallback = harness.recovery.run(harness.cancellation.token());
+  ASSERT_FALSE(fallback.success);
+  ASSERT_EQ(harness.state.golden_pending_session_fallbacks.load(), 1u);
+  ASSERT_GT(harness.state.last_session_restore_success_ms.load(), 0);
+  EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(harness.display.current, session));
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
+
+  harness.add_device("B");
+  harness.clock.advance(std::chrono::milliseconds(1000));
+  const auto restored = harness.recovery.run(harness.cancellation.token());
+
+  ASSERT_TRUE(restored.success);
+  ASSERT_TRUE(restored.snapshot);
+  EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(*restored.snapshot, golden));
+  EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(harness.display.current, golden));
+  EXPECT_GT(harness.display.apply_calls, 0);
+  EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
+  EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
+}
+
+TEST(DisplayHelperV2RecoveryEngine, DefaultRestoreRetainsRecentSessionCooldownForGolden) {
+  RecoveryHarness harness;
+  harness.add_device("C");
+  harness.add_device("G");
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, make_snapshot({{"C"}})));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, make_snapshot({{"G"}})));
+  harness.display.current = make_snapshot({{"X"}});
+  ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);
+
+  harness.clock.advance(std::chrono::seconds(5));
+  harness.display.ineffective_ids.insert("C");
+  harness.display.current = make_snapshot({{"X"}});
+  harness.display.apply_order.clear();
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_EQ(std::count(harness.display.apply_order.begin(), harness.display.apply_order.end(), "G"), 0);
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
+}
+
+TEST(DisplayHelperV2RecoveryEngine, SessionFirstKeepsCooldownWhenGoldenDeviceReturns) {
+  RecoveryHarness harness;
+  harness.add_device("A");
+  const auto session = make_snapshot({{"A"}});
+  const auto golden = make_snapshot({{"A"}, {"B"}});
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, session));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, golden));
+  harness.display.current = session;
+  ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_GT(harness.state.last_session_restore_success_ms.load(), 0);
+
+  harness.add_device("B");
+  harness.clock.advance(std::chrono::milliseconds(1000));
+  const auto restored = harness.recovery.run(harness.cancellation.token());
+
+  ASSERT_TRUE(restored.success);
+  ASSERT_TRUE(restored.snapshot);
+  EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(*restored.snapshot, session));
+  EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(harness.display.current, session));
   EXPECT_EQ(harness.display.apply_calls, 0);
-  EXPECT_EQ(harness.display.topology_calls, 0);
-  ASSERT_EQ(harness.display.reassert_calls.size(), 1u);
-  EXPECT_EQ(harness.display.reassert_calls.front().at("A"), 270);
-}
-
-// An all-default layout has no stale transform to refresh; the fast path must
-// stay a pure no-op.
-TEST(DisplayHelperV2RecoveryEngine, SkipsReassertWhenLayoutIsAllDefault) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-  harness.add_device("B");
-
-  auto baseline = make_snapshot({{"A"}, {"B"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 0}, {"B", 0}}));
-
-  harness.display.current = make_snapshot({{"B"}, {"A"}});
-  harness.display.current.m_primary_device = baseline.m_primary_device;
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_TRUE(outcome.success);
-  EXPECT_TRUE(harness.display.reassert_calls.empty());
-  EXPECT_EQ(harness.display.apply_calls, 0);
-}
-
-// The reassert is best-effort: its failure must never fail a restore that was
-// already confirmed on screen.
-TEST(DisplayHelperV2RecoveryEngine, ReassertFailureDoesNotFailConfirmedRestore) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-
-  auto baseline = make_snapshot({{"A"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 90}}));
-
-  harness.display.current = baseline;
-  harness.display.reassert_result = false;
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_TRUE(outcome.success);
-  ASSERT_EQ(harness.display.reassert_calls.size(), 1u);
-  EXPECT_EQ(harness.display.reset_staged_apply_state_calls, 1);
-}
-
-// A cancellation that lands during the final layout check must suppress both
-// the reassert side effect and the success bookkeeping.
-TEST(DisplayHelperV2RecoveryEngine, CancelledDuringConfirmSkipsReassert) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-
-  auto baseline = make_snapshot({{"A"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 270}}));
-
-  harness.display.current = baseline;
-  harness.display.on_current_layout_matches = [&] {
-    harness.cancellation.cancel();
-  };
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_FALSE(outcome.success);
-  EXPECT_TRUE(harness.display.reassert_calls.empty());
-  EXPECT_EQ(harness.display.apply_calls, 0);
-  EXPECT_EQ(harness.display.topology_calls, 0);
-  EXPECT_EQ(harness.display.reset_staged_apply_state_calls, 0);
-}
-
-// The full restore path owns rotation application; the forced reassert belongs
-// to the matching fast path only.
-TEST(DisplayHelperV2RecoveryEngine, FullRestoreAppliesRotationsWithoutReassert) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-  harness.add_device("B");
-
-  auto baseline = make_snapshot({{"A"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 270}}));
-
-  harness.display.current = make_snapshot({{"B"}});
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_TRUE(outcome.success);
-  EXPECT_EQ(harness.display.topology_calls, 1);
-  ASSERT_EQ(harness.display.rotation_apply_calls.size(), 1u);
-  EXPECT_EQ(harness.display.rotation_apply_calls.front().at("A"), 270);
-  EXPECT_TRUE(harness.display.reassert_calls.empty());
-}
-
-// A failed rotation stage whose rotation nevertheless landed (verify-level
-// layout match) must confirm via the second confirm_matches pass and still
-// perform the driver reassert there.
-TEST(DisplayHelperV2RecoveryEngine, SecondConfirmMatchReassertsAfterLateSettle) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-  harness.add_device("B");
-
-  auto baseline = make_snapshot({{"A"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 270}}));
-
-  harness.display.current = make_snapshot({{"B"}});
-  harness.display.apply_layout_rotations_result = false;
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_TRUE(outcome.success);
-  EXPECT_EQ(harness.display.topology_calls, 1);
-  ASSERT_EQ(harness.display.rotation_apply_calls.size(), 1u);
-  ASSERT_EQ(harness.display.reassert_calls.size(), 1u);
-  EXPECT_EQ(harness.display.reassert_calls.front().at("A"), 270);
-}
-
-// Documents current policy: when the rotation stage fails and the layout never
-// matches, the restore fails after both apply attempts (no silent success).
-TEST(DisplayHelperV2RecoveryEngine, RotationStageFailureFailsRestoreWhenLayoutNeverMatches) {
-  RecoveryHarness harness;
-  harness.add_device("A");
-  harness.add_device("B");
-
-  auto baseline = make_snapshot({{"A"}});
-  ASSERT_TRUE(harness.storage.save(
-    display_helper::v2::SnapshotTier::Current, baseline, codec::layout_rotation_map_t {{"A", 270}}));
-
-  harness.display.current = make_snapshot({{"B"}});
-  harness.display.apply_layout_rotations_result = false;
-  harness.display.layout_matches_result = false;
-
-  const auto outcome = harness.recovery.run(harness.cancellation.token());
-
-  EXPECT_FALSE(outcome.success);
-  EXPECT_EQ(harness.display.topology_calls, 2);
-  EXPECT_EQ(harness.display.rotation_apply_calls.size(), 2u);
-  EXPECT_TRUE(harness.display.reassert_calls.empty());
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
 }
 
 // --- rotation reassert on the matching fast path (Vibepollo #406 class) ---

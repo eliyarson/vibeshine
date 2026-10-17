@@ -3,6 +3,7 @@
  * @brief Declarations for the startup and shutdown of the apps started by a streaming Session.
  */
 #pragma once
+#include "managed_app_focus.h"
 
 #ifndef __kernel_entry
   #define __kernel_entry
@@ -31,9 +32,11 @@
 
 #ifdef _WIN32
   #include "tools/playnite_launcher/lossless_scaling.h"
+  #include "platform/windows/dualsense_usbip_gamepad.h"
 
 namespace VDISPLAY {
   enum class DRIVER_STATUS;
+  enum class DRIVER_SELECTION;
 }
 
 #endif
@@ -47,6 +50,14 @@ namespace proc {
 
 #ifdef _WIN32
   extern std::atomic<VDISPLAY::DRIVER_STATUS> vDisplayDriverStatus;
+  extern std::atomic<VDISPLAY::DRIVER_SELECTION> vDisplayDriverSelection;
+  struct vdisplay_driver_status_snapshot_t {
+    VDISPLAY::DRIVER_STATUS status;
+    VDISPLAY::DRIVER_SELECTION selection;
+  };
+  vdisplay_driver_status_snapshot_t vDisplayDriverStatusSnapshot();
+  void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status);
+  void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status, VDISPLAY::DRIVER_SELECTION selection);
   void initVDisplayDriver();
 #endif
 
@@ -59,6 +70,7 @@ namespace proc {
     bool uses_playnite {false};
     std::string playnite_id;
     std::string client_uuid;
+    std::uint64_t normal_vdd_identity_token {0};
     std::chrono::steady_clock::time_point launch_started_at {};
   };
 
@@ -139,7 +151,10 @@ namespace proc {
     bool playnite_fullscreen;
     bool frame_gen_limiter_fix;
     bool elevated;
+    bool dualsense_haptics {false};
     bool virtual_screen {false};
+    // Unset inherits the device preference; false allows normal client HDR requests.
+    std::optional<bool> prefer_10bit_sdr;
     std::optional<config::video_t::virtual_display_mode_e> virtual_display_mode_override;
     std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
     bool auto_detach;
@@ -180,7 +195,9 @@ namespace proc {
         _apps(std::move(apps)) {
     }
 
-    int execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
+    // Callers holding config::acquire_apply_read_gate() must pass true so
+    // replacement/failure cleanup defers its configuration write.
+    int execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session, bool config_read_gate_held = false);
 
     /**
      * @return `_app_id` if a process is running, otherwise returns `0`
@@ -209,9 +226,11 @@ namespace proc {
     running_app_state_t running_app_state() const;
     bool running_app_contains_pid(uint32_t pid);
 #endif
+    // Configuration reload must wait until the caller releases its read gate.
     void terminate(
       bool skip_display_revert = false,
-      bool stream_lifecycle_lock_held = false
+      bool stream_lifecycle_lock_held = false,
+      bool config_read_gate_held = false
     );
 
     // Hot-update app list and environment without disrupting a running app
@@ -229,11 +248,14 @@ namespace proc {
     bp::environment release_env();
 
   private:
-    int launch_app_commands(bool stream_lifecycle_lock_held);
+    int launch_app_commands(bool stream_lifecycle_lock_held, bool config_read_gate_held = false);
 
     std::atomic<int> _app_id;
 
     bp::environment _env;
+    // Entries inserted by a prior stream must not leak into a later launch,
+    // while values loaded from apps.json remain explicit user configuration.
+    std::unordered_set<std::string> _stream_owned_environment_keys;
     std::vector<ctx_t> _apps;
     ctx_t _app;
     std::chrono::steady_clock::time_point _app_launch_time;
@@ -245,6 +267,7 @@ namespace proc {
     // If no command associated with _app_id, yet it's still running
     bool placebo {};
 
+    std::unique_ptr<managed_app_focus::session> _app_focus;
     platf::steam::lifecycle::tracker _steam_tracker;
     std::shared_ptr<platf::steam::lifecycle::process_controller> _steam_process_controller;
     bool _steam_tracking_active {false};
@@ -253,7 +276,8 @@ namespace proc {
     std::chrono::steady_clock::time_point _steam_last_tracking_poll {};
 
 #ifdef _WIN32
-    bool _deferred_launch {false};
+    std::atomic_bool _deferred_launch {false};
+    std::chrono::steady_clock::time_point _dualsense_ready_deadline {};
     bool _lossless_should_start_support {false};
     playnite_launcher::lossless::lossless_scaling_app_metadata _lossless_metadata {};
 #endif
@@ -262,6 +286,7 @@ namespace proc {
     bp::group _process_group;
 
 #ifdef _WIN32
+    std::shared_ptr<platf::dualsense_usbip_gamepad::session_scope> _dualsense_usbip_session;
     GUID _virtual_display_guid {};
     bool _virtual_display_active {false};
 #endif
@@ -292,6 +317,7 @@ namespace proc {
 
   bool check_valid_png(const std::filesystem::path &path);
   std::string validate_app_image_path(std::string app_image_path);
+  std::optional<std::string> read_validated_app_image(const std::string &validated_path);
   std::string calculate_app_cover_fingerprint(std::string app_image_path);
   void refresh(const std::string &file_name);
   std::optional<proc::proc_t> parse(const std::string &file_name);

@@ -160,11 +160,12 @@ export function getConfigSelectOptions(
         vhf_xbox_one: 'config.gamepad_vhf_xbox_one',
         vhf_ds4: 'config.gamepad_vhf_ds4',
         vhf_ds5: 'config.gamepad_vhf_ds5',
+        usbip_ds5: 'config.gamepad_usbip_ds5',
         vhf_switch: 'config.gamepad_vhf_switch',
       };
       const prioritizedByPlatform: Record<string, string[]> = {
         freebsd: ['switch', 'xone'],
-        linux: ['ds5', 'xone', 'switch', 'x360'],
+        linux: ['xone', 'ds4', 'ds5', 'switch'],
         windows: [
           'x360',
           'ds4',
@@ -173,6 +174,7 @@ export function getConfigSelectOptions(
           'vhf_xbox_one',
           'vhf_ds4',
           'vhf_ds5',
+          'usbip_ds5',
           'vhf_switch',
         ],
       };
@@ -208,6 +210,7 @@ export function getConfigSelectOptions(
         options.push(
           { label: 'NvFBC', value: 'nvfbc' },
           { label: 'KWin', value: 'kwin' },
+          { label: 'SteamOS / Gamescope', value: 'gamescope' },
           { label: 'wlroots', value: 'wlr' },
           { label: 'KMS', value: 'kms' },
           { label: 'X11', value: 'x11' },
@@ -227,8 +230,8 @@ export function getConfigSelectOptions(
         }
       } else if (platform === 'linux') {
         options.push(
-          { label: 'NVIDIA NVENC (FFmpeg)', value: 'nvenc' },
-          { label: 'NVIDIA NVENC (Native, Experimental)', value: 'nvenc_experimental' },
+          { label: 'NVIDIA NVENC (Native)', value: 'nvenc' },
+          { label: 'NVIDIA NVENC (Legacy FFmpeg)', value: 'nvenc_legacy' },
           { label: 'Vulkan', value: 'vulkan' },
           { label: 'VA-API', value: 'vaapi' },
         );
@@ -444,6 +447,8 @@ export function getConfigSelectOptions(
       const options = platform.includes('linux')
         ? [
             { label: t('frameLimiter.provider.autoLinux'), value: 'auto' },
+            { label: t('frameLimiter.provider.mangohudProton'), value: 'mangohud-proton' },
+            { label: t('frameLimiter.provider.proton'), value: 'proton' },
             { label: t('frameLimiter.provider.mangohud'), value: 'mangohud' },
             { label: t('frameLimiter.provider.none'), value: 'none' },
           ]
@@ -458,19 +463,31 @@ export function getConfigSelectOptions(
           ];
       return ensureIncludesCurrentValue(options, ctx.currentValue);
     }
-    case 'frame_limiter_auto_virtual_framegen': {
+    case 'mangohud_limiter_method': {
       const options = [
+        { label: t('frameLimiter.mangohudMethod.early'), value: 'early' },
+        { label: t('frameLimiter.mangohudMethod.late'), value: 'late' },
+      ];
+      return ensureIncludesCurrentValue(options, ctx.currentValue);
+    }
+    case 'frame_limiter_auto_virtual_framegen': {
+      // Fastest to slowest virtual-screen refresh. The fixed 1000 Hz VRR mode is a
+      // Windows capture option; Linux virtual displays already present with real VRR.
+      const options = [
+        ...(platform.includes('linux')
+          ? []
+          : [{ label: t('frameLimiter.virtual.modeVrr'), value: 'vrr' }]),
         {
           label: t('frameLimiter.virtual.modeEnabled'),
           value: 'enabled',
         },
         {
-          label: t('frameLimiter.virtual.modeDisabled'),
-          value: 'disabled',
-        },
-        {
           label: t('frameLimiter.virtual.modeLegacy'),
           value: 'legacy',
+        },
+        {
+          label: t('frameLimiter.virtual.modeDisabled'),
+          value: 'disabled',
         },
       ];
       return ensureIncludesCurrentValue(options, ctx.currentValue);

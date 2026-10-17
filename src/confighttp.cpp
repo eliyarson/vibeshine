@@ -54,6 +54,7 @@
 
 #endif
 #include "logging.h"
+#include "log_export.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "remote_display_topology.h"
@@ -67,9 +68,14 @@
 #include "webrtc_stream.h"
 
 #ifdef _WIN32
+  #include "platform/windows/service_startup.h"
   #include "platform/windows/virtual_display_cleanup.h"
+  #include "platform/windows/display_helper_v2/win_scheduled_task_manager.h"
+  #include "platform/windows/virtual_display.h"
 #elif defined(__linux__)
+  #include "platform/linux/capture_status.h"
   #include "platform/linux/private_display.h"
+  #include "src/platform/linux/display_backend.h"
 #endif
 
 #include <nlohmann/json.hpp>
@@ -172,10 +178,11 @@ namespace confighttp {
       }
 
       const auto default_image = std::string {"remote-session/"} + std::string {*artwork};
+      const auto configured_name = control == remote_session::control_e::input ? "Remote Input" : "Remote Monitor";
       const auto index = find_app_index_by_uuid(file_tree["apps"], synthetic.uuid);
       if (!index) {
         file_tree["apps"].push_back({
-          {"name", synthetic.title},
+          {"name", configured_name},
           {"uuid", synthetic.uuid},
           {"image-path", default_image},
         });
@@ -184,8 +191,8 @@ namespace confighttp {
       }
 
       auto &app = file_tree["apps"][*index];
-      if (app.value("name", std::string {}) != synthetic.title) {
-        app["name"] = synthetic.title;
+      if (app.value("name", std::string {}) != configured_name) {
+        app["name"] = configured_name;
         changed = true;
       }
       if (!app.contains("image-path") || !app["image-path"].is_string() || app["image-path"].get<std::string>().empty()) {
@@ -354,7 +361,7 @@ namespace confighttp {
       }
 
       for (const auto &key : keys) {
-        if (key.rfind("playnite_", 0) == 0) {
+        if (key.rfind("app_focus_", 0) == 0 || key.rfind("playnite_", 0) == 0) {
           continue;
         }
 
@@ -1482,9 +1489,11 @@ namespace confighttp {
         "elevated",
         "auto-detach",
         "wait-all",
+        "prefer-10bit-sdr",
         "gen1-framegen-fix",
         "gen2-framegen-fix",
         "dlss-framegen-capture-fix",  // backward compatibility
+        "dualsense-haptics",
         "lossless-scaling-enabled",
         "lossless-scaling-framegen",
         "lossless-scaling-legacy-auto-detect"
@@ -2613,11 +2622,11 @@ namespace confighttp {
 
     print_req(request);
 
-    nvhttp::erase_all_clients();
+    const bool persisted = nvhttp::erase_all_clients();
     proc::proc.terminate();
 
     nlohmann::json output_tree;
-    output_tree["status"] = true;
+    output_tree["status"] = persisted;
     send_response(response, output_tree);
   }
 
@@ -2678,11 +2687,34 @@ namespace confighttp {
 #endif
     // Build/release date provided by CMake (ISO 8601 when available)
     output_tree["release_date"] = PROJECT_RELEASE_DATE;
+    // UI status reads must never start a capture or probe an encoder.
+    bool probe_complete = false;
+    const auto encoder_caps = video::advertised_encoder_capabilities(false, &probe_complete);
+    output_tree["encoder_status"] = {
+      {"state", probe_complete ? "ready" : video::has_attempted_encoder_probe() ? "failed" : "unknown"},
+      {"h264", probe_complete},
+      {"hevc", probe_complete && encoder_caps.hevc_mode >= 2},
+      {"av1", probe_complete && encoder_caps.av1_mode >= 2},
+    };
 #if defined(__linux__)
+    const char *session_role = std::getenv("VIBESHINE_SESSION_ROLE");
+    const std::string role = session_role ? session_role : "unknown";
+    output_tree["linux"] = {{"session_role", role == "desktop" || role == "greeter" ? role : "unknown"}};
+    const bool managed_active = platf::linux_capture_status::managed_event_capture_active();
+    output_tree["capture_status"] = {
+      {"configured_backend", config::video.capture},
+      {"observed_backend", managed_active ? "kms" : "unknown"},
+      {"managed_event_driven", managed_active},
+      {"virtual_display_configured", config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled},
+    };
+    const auto display_capabilities = platf::linux_display::backend().capabilities();
+    const bool virtual_capable = display_capabilities.independent_outputs;
+    const bool virtual_ready = display_capabilities.independent_outputs_ready;
     output_tree["virtual_display"] = {
-      {"capable", platf::linux_private_display::capable()},
-      {"ready", platf::linux_private_display::ready()},
-      {"backend", "kscreen-vkms"},
+      {"capable", virtual_capable},
+      {"ready", virtual_ready},
+      {"reason", virtual_ready ? "" : virtual_capable ? "session_or_output_unavailable" : "driver_or_outputs_unavailable"},
+      {"backend", display_capabilities.backend_name},
       {"modes", {"per_client", "shared"}},
       {"layouts", {"exclusive", "extended", "extended_primary", "extended_isolated", "extended_primary_isolated"}},
       {"display_enumeration", true},
@@ -2693,6 +2725,49 @@ namespace confighttp {
     };
 #endif
 #if defined(_WIN32)
+    const auto driver_snapshot = proc::vDisplayDriverStatusSnapshot();
+    const auto driver_status = driver_snapshot.status;
+    const auto active_driver = driver_snapshot.selection;
+    const auto driver_status_name = [](const VDISPLAY::DRIVER_STATUS status) {
+      switch (status) {
+        case VDISPLAY::DRIVER_STATUS::OK:
+          return "ready";
+        case VDISPLAY::DRIVER_STATUS::FAILED:
+          return "failed";
+        case VDISPLAY::DRIVER_STATUS::VERSION_INCOMPATIBLE:
+          return "version_incompatible";
+        case VDISPLAY::DRIVER_STATUS::WATCHDOG_FAILED:
+          return "watchdog_failed";
+        case VDISPLAY::DRIVER_STATUS::UNKNOWN:
+        default:
+          return "unknown";
+      }
+    };
+    const auto driver_selection_name = [](const VDISPLAY::DRIVER_SELECTION selection) -> const char * {
+      switch (selection) {
+        case VDISPLAY::DRIVER_SELECTION::VIBESHINE:
+          return "vibeshine";
+        case VDISPLAY::DRIVER_SELECTION::SUDOVDA:
+          return "sudovda";
+        case VDISPLAY::DRIVER_SELECTION::UNKNOWN:
+        default:
+          return nullptr;
+      }
+    };
+    const auto configured_driver = config::video.dd.use_sunshine_virtual_display_driver
+                                     ? "vibeshine"
+                                     : "sudovda";
+    nlohmann::json driver_metadata = {
+      {"configured", configured_driver},
+      {"status", driver_status_name(driver_status)},
+      {"status_code", static_cast<int>(driver_status)},
+    };
+    if (const auto active_name = driver_selection_name(active_driver)) {
+      driver_metadata["active"] = active_name;
+    } else {
+      driver_metadata["active"] = nullptr;
+    }
+    output_tree["virtual_display_driver"] = std::move(driver_metadata);
     try {
       const auto gpus = platf::enumerate_gpus();
       if (!gpus.empty()) {
@@ -3019,8 +3094,12 @@ namespace confighttp {
     print_req(request);
 
     nlohmann::json output_tree;
-    const int active = rtsp_stream::session_count() + static_cast<int>(webrtc_stream::active_session_count());
-    const bool app_running = proc::proc.running() > 0;
+    // Status polling runs on the HTTPS event loop. The lifecycle versions of
+    // these queries can join capture threads or terminate an exited app,
+    // blocking every Web UI request while stream teardown waits after resume.
+    // The RTSP and control loops own cleanup; report their current snapshots.
+    const int active = rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count());
+    const bool app_running = proc::proc.current_app_id() > 0;
     output_tree["activeSessions"] = active;
     output_tree["appRunning"] = app_running;
     output_tree["appName"] = app_running ? proc::proc.get_last_run_app_name() : "";
@@ -3037,7 +3116,7 @@ namespace confighttp {
     }
     print_req(request);
 
-    send_response(response, host_stats_to_json(host_stats::latest()));
+    send_response(response, host_stats_to_json(host_stats::latest_for_consumer()));
   }
 
   // Static host info — model strings + total RAM/VRAM, sampled once.
@@ -3868,8 +3947,8 @@ namespace confighttp {
         return;
       }
 
-      std::ifstream in(validated_path, std::ios::binary);
-      if (!in) {
+      const auto image = proc::read_validated_app_image(validated_path);
+      if (!image) {
         BOOST_LOG(warning) << "Unable to read cover image file: " << validated_path;
         bad_request(response, request, "Unable to read cover image file");
         return;
@@ -3880,7 +3959,7 @@ namespace confighttp {
       headers.emplace("X-Frame-Options", "DENY");
       headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
 
-      response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+      response->write(SimpleWeb::StatusCode::success_ok, *image, headers);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "GetCover: "sv << e.what();
       bad_request(response, request, e.what());
@@ -4080,6 +4159,71 @@ namespace confighttp {
       bad_request(response, request, e.what());
     }
   }
+
+#ifndef _WIN32
+  void downloadLogs(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    try {
+      logging::log_flush();
+      std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> candidates;
+      for (const auto &path : logging::recent_session_logs(30)) {
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(path, ec);
+        if (!ec) {
+          candidates.emplace_back(path, mtime);
+        }
+      }
+      // Snapshot timestamps before sorting: the active log can change during collection.
+      // Match the Windows support bundle limits, selecting newest files first.
+      std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+      });
+      constexpr std::size_t max_files = 32;
+      constexpr std::size_t max_bytes = 64 * 1024 * 1024;
+      std::size_t bytes = 0;
+      log_export::export_log_sanitizer_t sanitizer;
+      std::vector<log_export::ZipDataEntry> entries;
+      for (const auto &[path, mtime] : candidates) {
+        if (entries.size() >= max_files || bytes >= max_bytes) {
+          break;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) {
+          continue;
+        }
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || size > max_bytes - bytes) {
+          continue;
+        }
+        std::ifstream file(path, std::ios::binary);
+        if (!file) {
+          continue;
+        }
+        // Bound reads even if the active file grows during collection.
+        std::string data(static_cast<std::size_t>(size), '\0');
+        file.read(data.data(), static_cast<std::streamsize>(data.size()));
+        data.resize(static_cast<std::size_t>(file.gcount()));
+        bytes += data.size();
+        entries.push_back(log_export::make_export_log_entry(sanitizer, path.filename().string(), std::move(data), mtime));
+      }
+      if (entries.empty()) {
+        bad_request(response, request, "No retained log files are available");
+        return;
+      }
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/zip");
+      headers.emplace("Content-Disposition", "attachment; filename=\"vibeshine_logs.zip\"");
+      headers.emplace("Cache-Control", "no-store");
+      headers.emplace("X-Frame-Options", "DENY");
+      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+      response->write(success_ok, log_export::build_zip_from_entries(entries), headers);
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+#endif
 
   /**
    * @brief Get the logs from the log file.
@@ -4318,13 +4462,21 @@ namespace confighttp {
     print_req(request);
 
     nlohmann::json output_tree;
+#ifdef _WIN32
+    if (!display_helper_integration::maintenance_available()) {
+      output_tree["status"] = false;
+      output_tree["error"] = "Display maintenance requires display automation or an active virtual display.";
+      send_response(response, output_tree);
+      return;
+    }
+#endif
     output_tree["status"] = display_helper_integration::reset_persistence();
     send_response(response, output_tree);
   }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
   /**
-   * @brief Execute the same terminal virtual-display cleanup as the restore hotkey.
+   * @brief Terminate all managed virtual displays, overriding active ownership.
    * @api_examples{/api/display/terminate_virtual| POST| {"status":true}}
    */
   void postTerminateVirtualDisplay(resp_https_t response, req_https_t request) {
@@ -4337,6 +4489,7 @@ namespace confighttp {
     print_req(request);
 
     nlohmann::json out;
+#ifdef _WIN32
     const auto result = platf::virtual_display_cleanup::terminate_all("maintenance_api");
     out["status"] = result.virtual_displays_removed;
     out["driver_watchdog_stopped"] = true;
@@ -4344,13 +4497,23 @@ namespace confighttp {
     out["virtual_displays_removed"] = result.virtual_displays_removed;
     out["restore_dispatched"] = result.helper_revert_dispatched;
     out["database_restore_applied"] = result.database_restore_applied;
+    out["physical_display_recovered"] = result.physical_display_recovered;
     out["watchdogs_stopped"] = true;
+#else
+    const auto result = platf::linux_private_display::terminate_all();
+    out["status"] = result.virtual_displays_removed;
+    out["virtual_displays_removed"] = result.virtual_displays_removed;
+    out["topology_restored"] = result.topology_restored;
+    out["physical_display_recovered"] = result.physical_display_recovered;
+#endif
     if (!result.virtual_displays_removed) {
       out["error"] = "One or more managed virtual displays could not be removed.";
     }
     send_response(response, out, "no-store");
   }
+#endif
 
+#ifdef _WIN32
   /**
    * @brief Export the current Windows display settings as a golden restore snapshot.
    * @api_examples{/api/display/export_golden| POST| {"status":true}}
@@ -4364,6 +4527,12 @@ namespace confighttp {
     }
     print_req(request);
     nlohmann::json out;
+    if (!display_helper_integration::maintenance_available()) {
+      out["status"] = false;
+      out["error"] = "Display maintenance requires display automation or an active virtual display.";
+      send_response(response, out);
+      return;
+    }
     try {
       const bool ok = display_helper_integration::export_golden_restore();
       out["status"] = ok;
@@ -4925,6 +5094,18 @@ namespace confighttp {
       }
     } catch (...) {
     }
+    out["maintenance_available"] = display_helper_integration::maintenance_available();
+    out["helper_engine"] = display_helper_integration::legacy_helper_engine_selected() ? "legacy" : "v2";
+    bool session_current_exists = false;
+    bool session_previous_exists = false;
+    for (const auto &snapshot : golden_snapshot_candidates()) {
+      session_current_exists = session_current_exists || file_exists_nofail(snapshot.parent_path() / L"display_session_current.json");
+      session_previous_exists = session_previous_exists || file_exists_nofail(snapshot.parent_path() / L"display_session_previous.json");
+    }
+    out["session_current_exists"] = session_current_exists;
+    out["session_previous_exists"] = session_previous_exists;
+    display_helper::v2::WinScheduledTaskManager tasks;
+    out["restore_task_state"] = display_helper::restore_task_state_name(tasks.restore_task_state());
     out["exists"] = exists;
     out["snapshot_version"] = snapshot_version ? nlohmann::json(*snapshot_version) : nlohmann::json(nullptr);
     out["latest_snapshot_version"] = kGoldenSnapshotLatestVersion;
@@ -4989,6 +5170,42 @@ namespace confighttp {
     }
     out["deleted"] = any_deleted;
     send_response(response, out);
+  }
+#endif
+
+#ifdef _WIN32
+  nlohmann::json serviceStartupResponse(const service_ctrl::startup_state &state) {
+    const char *mode = state.start_type == SERVICE_AUTO_START   ? "automatic" :
+                       state.start_type == SERVICE_DEMAND_START ? "manual" :
+                       state.start_type == SERVICE_DISABLED     ? "disabled" :
+                                                                  "unknown";
+    return {{"status", state.status}, {"installed", state.installed}, {"automatic", state.automatic}, {"start_type", mode}, {"can_change", state.can_change}, {"error", state.error}, {"error_code", state.error_code}};
+  }
+
+  void getServiceStartup(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    send_response(response, serviceStartupResponse(service_ctrl::get_service_startup()));
+  }
+
+  void saveServiceStartup(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+    try {
+      const auto body = nlohmann::json::parse(request->content.string());
+      if (!body.is_object() || !body.contains("automatic") || !body["automatic"].is_boolean()) {
+        bad_request(response, request, "automatic must be a boolean");
+        return;
+      }
+      send_response(response, serviceStartupResponse(service_ctrl::set_service_startup(body["automatic"].get<bool>())));
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
   }
 #endif
 
@@ -5399,6 +5616,8 @@ namespace confighttp {
     server.default_resource["GET"] = getWebUi;
     thread_pool_util::ThreadPool blocking_route_pool;
     blocking_route_pool.start(1);
+    thread_pool_util::ThreadPool metadata_route_pool;
+    metadata_route_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler) {
       server.resource[pattern][method] = [method, handler](resp_https_t response, req_https_t request) {
@@ -5413,12 +5632,13 @@ namespace confighttp {
       };
       record_token_route(normalize_route_pattern(pattern), method);
     };
-    auto register_blocking_api_route = [&](const char *pattern, const char *method, const auto &handler) {
-      register_api_route(pattern, method, [&blocking_route_pool, handler](resp_https_t response, req_https_t request) {
+    auto register_blocking_api_route = [&](const char *pattern, const char *method, const auto &handler, thread_pool_util::ThreadPool *route_pool = nullptr) {
+      auto *worker_pool = route_pool ? route_pool : &blocking_route_pool;
+      register_api_route(pattern, method, [worker_pool, handler](resp_https_t response, req_https_t request) {
         if (!authenticate(response, request)) {
           return;
         }
-        blocking_route_pool.push([handler, response = std::move(response), request = std::move(request)]() mutable {
+        worker_pool->push([handler, response = std::move(response), request = std::move(request)]() mutable {
           try {
             handler(response, request);
           } catch (const std::exception &e) {
@@ -5446,12 +5666,23 @@ namespace confighttp {
     // Partial updates for config settings; merges with existing file and
     // removes keys when value is null or empty string.
     register_api_route("^/api/config$", "PATCH", patchConfig);
-    register_api_route("^/api/metadata$", "GET", getMetadata);
+    // Capability cache lookup resolves the current output/adapter and can test
+    // desktop duplication. Keep display-driver waits off the HTTPS event loop,
+    // including while a paused application retains its virtual display.
+    // Use a separate worker so a stalled lookup also leaves display recovery
+    // and the other blocking management APIs available.
+    register_blocking_api_route("^/api/metadata$", "GET", getMetadata, &metadata_route_pool);
     register_api_route("^/api/configLocale$", "GET", getLocale);
     register_api_route("^/api/restart$", "POST", restart);
+#ifdef _WIN32
+    register_api_route("^/api/service/startup$", "GET", getServiceStartup);
+    register_api_route("^/api/service/startup$", "POST", saveServiceStartup);
+#endif
     register_blocking_api_route("^/api/reset-display-device-persistence$", "POST", resetDisplayDevicePersistence);
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     register_blocking_api_route("^/api/display/terminate_virtual$", "POST", postTerminateVirtualDisplay);
+#endif
+#ifdef _WIN32
     register_blocking_api_route("^/api/display/export_golden$", "POST", postExportGoldenDisplay);
     register_blocking_api_route("^/api/display/golden_status$", "GET", getGoldenStatus);
     register_api_route("^/api/display/golden$", "DELETE", deleteGolden);
@@ -5472,8 +5703,8 @@ namespace confighttp {
     register_api_route("^/api/apps/([0-9]+)$", "DELETE", deleteApp);
     register_api_route("^/api/clients/unpair-all$", "POST", unpairAll);
     register_api_route("^/api/clients/list$", "GET", getClients);
-    register_api_route("^/api/clients/display-layout$", "GET", getClientDisplayLayout);
-    register_api_route("^/api/clients/display-layout$", "PUT", putClientDisplayLayout);
+    register_blocking_api_route("^/api/clients/display-layout$", "GET", getClientDisplayLayout);
+    register_blocking_api_route("^/api/clients/display-layout$", "PUT", putClientDisplayLayout);
     register_api_route("^/api/clients/hdr-profiles$", "GET", getHdrProfiles);
     register_api_route("^/api/clients/update$", "POST", updateClient);
     register_api_route("^/api/clients/unpair$", "POST", unpair);
@@ -5534,6 +5765,8 @@ namespace confighttp {
     register_blocking_api_route("^/api/logs/export$", "GET", downloadPlayniteLogs);
     register_blocking_api_route("^/api/logs/export_crash/manifest$", "GET", getCrashBundleManifest);
     register_blocking_api_route("^/api/logs/export_crash$", "GET", downloadCrashBundle);
+#else
+    register_blocking_api_route("^/api/logs/export$", "GET", downloadLogs);
 #endif
     register_api_route("^/api/token$", "POST", generateApiToken);
     register_api_route("^/api/tokens$", "GET", listApiTokens);
@@ -5585,7 +5818,10 @@ namespace confighttp {
 
     tcp.join();
     blocking_route_pool.stop();
+    metadata_route_pool.stop();
     blocking_route_pool.join();
+    metadata_route_pool.join();
+    webrtc_stream::shutdown_all_sessions();
     // std::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }
 

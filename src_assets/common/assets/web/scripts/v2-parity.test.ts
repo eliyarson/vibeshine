@@ -2,7 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { captureOptionsForPlatform, settingsCategories } from '../configs/settingsSchema.ts';
+import { getConfigSelectOptions } from '../configs/configSelectOptions.ts';
+import { getConfigSelectOptions as getLegacyConfigSelectOptions } from '../../web-legacy/configs/configSelectOptions.ts';
+import {
+  matchesPlatform,
+  settingsFields,
+  optionsForPlatform,
+  encoderFamilyFor,
+  fieldForPlatform,
+  captureOptionsForPlatform,
+  frameGenerationOptionsForPlatform,
+  gamepadOptionsForPlatform,
+  settingsCategories,
+  settingsDefaults,
+  type SettingsField,
+} from '../configs/settingsSchema.ts';
 import {
   displayFieldVisibility,
   downsampleHostHistory,
@@ -15,7 +29,7 @@ import {
 test('capture options follow the host platform', () => {
   assert.deepEqual(
     captureOptionsForPlatform('linux').map((option) => option.value),
-    ['', 'kms', 'kwin', 'portal', 'wlr', 'x11', 'nvfbc'],
+    ['', 'kms', 'kwin', 'gamescope', 'portal', 'wlr', 'x11', 'nvfbc'],
   );
   assert.deepEqual(
     captureOptionsForPlatform('windows').map((option) => option.value),
@@ -25,6 +39,66 @@ test('capture options follow the host platform', () => {
     captureOptionsForPlatform('macos').map((option) => option.value),
     [''],
   );
+});
+
+test('gamepad options follow the host platform', () => {
+  assert.deepEqual(
+    gamepadOptionsForPlatform('linux').map((option) => option.value),
+    ['auto', 'xone', 'ds4', 'ds5', 'switch'],
+  );
+  assert.deepEqual(
+    gamepadOptionsForPlatform('windows').map((option) => option.value),
+    [
+      'auto',
+      'x360',
+      'ds4',
+      'vhf',
+      'vhf_xbox',
+      'vhf_xbox_one',
+      'vhf_ds4',
+      'vhf_ds5',
+      'usbip_ds5',
+      'vhf_switch',
+    ],
+  );
+  const legacyOptions = readFileSync(
+    new URL('../../web-legacy/configs/configSelectOptions.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(legacyOptions, /linux:\s*\['xone', 'ds4', 'ds5', 'switch'\]/);
+});
+
+test('both settings interfaces offer the composite DualSense on Windows and preserve saved values', () => {
+  for (const getOptions of [getConfigSelectOptions, getLegacyConfigSelectOptions]) {
+    const context = { t: (key: string) => key, platform: 'windows' };
+    const option = getOptions('gamepad', context).find(
+      (candidate) => candidate.value === 'usbip_ds5',
+    );
+    assert.equal(option?.label, 'usbip_ds5', 'an untranslated label retains a usable fallback');
+
+    const translated = getOptions('gamepad', {
+      ...context,
+      t: (key: string) =>
+        key === 'config.gamepad_usbip_ds5' ? 'DualSense with waveform haptics' : key,
+    }).find((candidate) => candidate.value === 'usbip_ds5');
+    assert.equal(translated?.label, 'DualSense with waveform haptics');
+
+    for (const platform of ['linux', 'macos']) {
+      assert.equal(
+        getOptions('gamepad', { ...context, platform }).some(
+          (candidate) => candidate.value === 'usbip_ds5',
+        ),
+        false,
+        `${platform} must not offer the Windows USB/IP driver`,
+      );
+    }
+    assert.ok(
+      getOptions('gamepad', { ...context, currentValue: 'future_controller' }).some(
+        (candidate) => candidate.value === 'future_controller',
+      ),
+      'loading a saved controller selection must not silently change it',
+    );
+  }
 });
 
 test('Linux keeps common virtual-display policy and hides Windows display internals', () => {
@@ -50,7 +124,6 @@ test('Linux keeps common virtual-display policy and hides Windows display intern
     'dd_snapshot_restore_hotkey',
     'dd_snapshot_restore_hotkey_modifiers',
     'wgc_pacing_smoothing',
-    'ds4_back_as_touchpad_click',
     'always_send_scancodes',
     'native_pen_touch',
     'install_steam_audio_drivers',
@@ -63,6 +136,8 @@ test('Linux keeps common virtual-display policy and hides Windows display intern
     assert.equal(field.platform, 'windows', `${field.key} must remain Windows-only`);
   }
   for (const key of [
+    'gamepad',
+    'ds4_back_as_touchpad_click',
     'dd_virtual_display_scale',
     'dd_config_revert_delay',
     'dd_config_revert_on_disconnect',
@@ -71,6 +146,168 @@ test('Linux keeps common virtual-display policy and hides Windows display intern
     const field = fields.find((candidate) => candidate.key === key);
     assert.deepEqual(field?.platform, ['windows', 'linux'], `${key} must support Linux cleanup`);
   }
+
+  const waylandHdrCompatibility = fields.find(
+    (candidate) => candidate.key === 'wayland_hdr_compatibility',
+  );
+  assert.equal(
+    waylandHdrCompatibility?.platform,
+    'linux',
+    'Wayland HDR compatibility must remain Linux-only',
+  );
+  const legacyAudioVideo = readFileSync(
+    new URL('../../web-legacy/configs/tabs/AudioVideo.vue', import.meta.url),
+    'utf8',
+  );
+  const legacyStore = readFileSync(
+    new URL('../../web-legacy/stores/config.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(legacyAudioVideo, /v-model:checked="config\.wayland_hdr_compatibility"/);
+  assert.match(legacyStore, /wayland_hdr_compatibility:\s*false/);
+});
+
+test('Linux exposes Remote Monitor behavior controls', () => {
+  const remoteMonitor = settingsCategories
+    .flatMap((category) => category.groups)
+    .find((group) => group.id === 'display_remote_monitor');
+  assert.ok(remoteMonitor);
+
+  for (const key of [
+    'remote_monitor_mute_audio',
+    'remote_monitor_disconnect_on_stream_end',
+    'remote_monitor_disconnect_on_client_disconnect',
+    'remote_monitor_terminate_on_first_request',
+  ]) {
+    const field: SettingsField | undefined = remoteMonitor.fields.find(
+      (candidate) => candidate.key === key,
+    );
+    assert.deepEqual(field?.platform, ['windows', 'linux'], `${key} must support Linux`);
+  }
+});
+
+test('Everyday keeps impactful stream choices together and detailed tuning in categories', () => {
+  const everyday = settingsCategories.find((category) => category.id === 'everyday')!;
+  const groups = everyday.groups.filter((group) => matchesPlatform(group, 'linux'));
+  assert.deepEqual(
+    groups.map((group) => group.id),
+    [
+      'everyday_display',
+      'everyday_smoothness',
+      'everyday_pyrowave',
+      'everyday_remote_monitor',
+      'everyday_integrations',
+      'everyday_compatibility',
+      'everyday_resolution',
+      'everyday_encoding',
+      'everyday_recovery',
+      'everyday_automation',
+    ],
+  );
+  assert.deepEqual(
+    groups.filter((group) => !group.collapsed).map((group) => group.id),
+    ['everyday_display', 'everyday_smoothness', 'everyday_pyrowave'],
+  );
+  const keys = groups.flatMap((group) =>
+    group.fields.filter((field) => matchesPlatform(field, 'linux')).map((field) => field.key),
+  );
+  for (const key of [
+    'virtual_display_mode',
+    'virtual_display_layout',
+    'dd_resolution_option',
+    'dd_refresh_rate_option',
+    'dd_virtual_display_scale',
+    'dd_hdr_request_override',
+    'capture',
+    'encoder',
+    'nvenc_preset',
+    'fec_percentage',
+    'dd_config_revert_on_disconnect',
+    'dd_paused_virtual_display_timeout_secs',
+    'frame_limiter_auto_virtual_framegen',
+    'frame_limiter_provider',
+    'mangohud_preset',
+    'pyrowave',
+    'virtual_display_max_clients',
+    'remote_monitor_mute_audio',
+    'dd_mode_remapping',
+    'global_prep_cmd',
+  ])
+    assert.ok(keys.includes(key));
+  for (const key of [
+    'stream_audio',
+    'dd_configuration_option',
+    'controller',
+    'nvenc_twopass',
+    'rtss_install_path',
+    'lossless_scaling_path',
+  ])
+    assert.ok(!keys.includes(key));
+});
+
+test('Linux virtual-display pacing uses Linux-specific copy', () => {
+  assert.deepEqual(
+    frameGenerationOptionsForPlatform('linux').map((option) => option.labelKey),
+    [
+      'ui.settings.options.frame_generation.automatic_linux',
+      'ui.settings.options.frame_generation.compatibility_linux',
+      'ui.settings.options.frame_generation.off_linux',
+    ],
+  );
+
+  const messages = JSON.parse(
+    readFileSync(new URL('../public/assets/locale/ui/en.json', import.meta.url), 'utf8'),
+  );
+  const linuxCopy = [
+    messages.ui.settings.fields.frame_limiter_auto_virtual_framegen.description_linux,
+    messages.ui.settings.groups.everyday_remote_monitor.description,
+    messages.ui.settings.groups.everyday_smoothness.description_linux,
+    messages.ui.settings.options.frame_generation.automatic_linux,
+    messages.ui.settings.options.frame_generation.compatibility_linux,
+    messages.ui.settings.options.frame_generation.off_linux,
+    messages.ui.settings.summary.automatic_pacing_linux,
+    messages.ui.settings.summary.automatic_pacing_limiter_off_linux,
+    messages.ui.settings.summary.compatibility_pacing_linux,
+    messages.ui.settings.summary.compatibility_pacing_limiter_off_linux,
+  ];
+  for (const copy of linuxCopy) {
+    assert.equal(typeof copy, 'string');
+    assert.doesNotMatch(copy, /\b(?:WGC|Windows)\b/i);
+  }
+});
+
+test('Linux Proton and MangoHUD limiter choices stay aligned with legacy UI', () => {
+  assert.equal(settingsDefaults.frame_limiter_provider, 'auto');
+  assert.equal(settingsDefaults.mangohud_limiter_method, 'late');
+
+  const fields = settingsCategories.flatMap((category) =>
+    category.groups.flatMap((group) => group.fields),
+  );
+  const method = fields.find((field) => field.key === 'mangohud_limiter_method');
+  assert.deepEqual(method?.platform, 'linux');
+  assert.deepEqual(method?.visibleWhen, {
+    key: 'frame_limiter_provider',
+    equals: 'mangohud',
+  });
+  assert.deepEqual(
+    method?.options?.map((option) => option.value),
+    ['early', 'late'],
+  );
+
+  const messages = JSON.parse(
+    readFileSync(new URL('../public/assets/locale/ui/en.json', import.meta.url), 'utf8'),
+  );
+  assert.match(messages.ui.integrations.mangohud.providerAuto, /Proton.*MangoHUD/i);
+  assert.match(messages.ui.integrations.mangohud.limiterMethodDescription, /latency/i);
+  assert.match(messages.ui.integrations.mangohud.limiterMethodDescription, /frame generation/i);
+
+  const legacyStep = readFileSync(
+    new URL('../../web-legacy/configs/tabs/audiovideo/FrameLimiterStep.vue', import.meta.url),
+    'utf8',
+  );
+  assert.match(legacyStep, /value: 'mangohud-proton'/);
+  assert.match(legacyStep, /value: 'proton'/);
+  assert.match(legacyStep, /setting-key="mangohud_limiter_method"/);
 });
 
 test('Linux maintenance omits Windows-only support and recovery sections', () => {
@@ -91,6 +328,29 @@ test('Linux uses display enumeration and persistence reset', () => {
     settingsView,
     /v-if="\(isWindowsHost \|\| isLinuxHost\) && activeCategory === 'display' && !isSearching"/,
   );
+  assert.match(settingsView, /v-if="supportsDisplayDeviceEnumeration && !displayDevicesError"/);
+});
+
+test('Settings protects drafts and keeps restart actions available', () => {
+  const settingsView = readFileSync(new URL('../views/SettingsView.vue', import.meta.url), 'utf8');
+  assert.match(settingsView, /<form[\s\S]*@submit\.prevent="save"/);
+  assert.match(settingsView, /class="button button--primary" type="submit"/);
+  assert.match(settingsView, /:disabled="loading \|\| saving \|\| isDirty"/);
+  assert.match(settingsView, /restartAvailable\.value \|\|= Boolean\(result\.restartRequired\)/);
+  assert.match(settingsView, /v-else-if="notice \|\| restartAvailable"/);
+  assert.match(settingsView, /:disabled="restarting"/);
+});
+
+test('Settings explains unavailable host metadata and virtual-display readiness', () => {
+  const settingsView = readFileSync(new URL('../views/SettingsView.vue', import.meta.url), 'utf8');
+  assert.match(settingsView, /metadataUnavailable\.value = true/);
+  assert.match(settingsView, /virtualDisplayUnavailable/);
+
+  const messages = JSON.parse(
+    readFileSync(new URL('../public/assets/locale/ui/en.json', import.meta.url), 'utf8'),
+  );
+  assert.equal(typeof messages.ui.settings.metadata_unavailable.description, 'string');
+  assert.equal(typeof messages.ui.settings.virtual_display_unavailable.description, 'string');
 });
 
 test('global command rows preserve order, verbatim text, and Windows elevation', () => {
@@ -161,4 +421,30 @@ test('host compute readouts label current and peak values explicitly', () => {
     /ENC[\s\S]*t\('stats\.current'\)[\s\S]*current\.encoder[\s\S]*t\('stats\.peak'\)[\s\S]*peak\.encoder/,
   );
   assert.doesNotMatch(chart, /t\('stats\.peak'\)[^\n]*\/[^\n]*t\('stats\.current'\)/);
+});
+
+test('advanced encoder settings have actual fields and platform-aware options', () => {
+  for (const key of [
+    'nvenc_twopass',
+    'nvenc_spatial_aq',
+    'qsv_coder',
+    'amd_rc',
+    'vaapi_strict_rc_buffer',
+    'vk_tune',
+    'sw_preset',
+    'vt_software',
+    'keybindings',
+    'session_token_ttl_seconds',
+    'realtime_stats_show_host_stats',
+  ])
+    assert.ok(settingsFields.has(key), key);
+  assert.equal(encoderFamilyFor('vaapi'), 'vaapi');
+  assert.equal(encoderFamilyFor('vulkan'), 'vulkan');
+  assert.equal(encoderFamilyFor('nvenc_legacy'), 'nvidia');
+  assert.equal(matchesPlatform(settingsFields.get('qsv_coder')!, 'linux'), false);
+  assert.equal(fieldForPlatform(settingsFields.get('adapter_name')!, 'linux').kind, 'text');
+  assert.equal(
+    optionsForPlatform(settingsFields.get('virtual_display_mode')!, 'linux')[0].value,
+    'per_client',
+  );
 });

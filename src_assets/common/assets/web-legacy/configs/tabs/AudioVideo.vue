@@ -156,7 +156,7 @@ const virtualDisplayMode = computed<'disabled' | 'per_client' | 'shared'>({
 const virtualDisplayScale = computed<number>({
   get() {
     const value = Number(config.value?.['dd_virtual_display_scale']);
-    return Number.isFinite(value) ? value : -1;
+    return Number.isFinite(value) ? value : 0;
   },
   set(value) {
     if (!config.value) return;
@@ -264,6 +264,12 @@ function selectVirtualDisplayLayout(v: unknown) {
 
     <PlatformLayout>
       <template #windows>
+        <ConfigFieldRenderer
+          setting-key="audio_sink_capture_only"
+          v-model="config.audio_sink_capture_only"
+          class="mb-6"
+        />
+
         <ConfigFieldRenderer
           setting-key="virtual_sink"
           v-model="config.virtual_sink"
@@ -451,22 +457,27 @@ function selectVirtualDisplayLayout(v: unknown) {
               </transition>
             </div>
 
-            <!-- HDR Calibration Tip for per-client virtual display -->
-            <transition name="fade">
-              <div
-                v-if="virtualDisplayMode === 'per_client'"
-                class="mt-4 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 p-3"
-              >
-                <p class="text-[11px] text-blue-900 dark:text-blue-100">
-                  <span class="flex items-start gap-2">
-                    <i
-                      class="fas fa-lightbulb text-blue-600 dark:text-blue-400 flex-shrink-0 mt-0.5"
-                    />
-                    <span class="block">{{ $t('config.virtual_display_hdr_tip') }}</span>
+
+            <div
+              class="mt-4 rounded-lg border border-dark/10 bg-surface/20 p-3 dark:border-light/10 sm:p-4"
+            >
+              <ConfigFieldRenderer
+                v-if="platform === 'windows' || platform === 'linux'"
+                setting-key="virtual_display_max_clients"
+                v-model="config.virtual_display_max_clients"
+                class="mb-3"
+              />
+              <n-checkbox v-model:checked="config.remote_monitor_confirm_app_replacement">
+                <div class="flex flex-col">
+                  <span class="text-sm font-medium">
+                    {{ $t('config.remote_monitor_confirm_app_replacement') }}
                   </span>
-                </p>
-              </div>
-            </transition>
+                  <span class="mt-1 text-[11px] leading-snug opacity-70">
+                    {{ $t('config.remote_monitor_confirm_app_replacement_desc') }}
+                  </span>
+                </div>
+              </n-checkbox>
+            </div>
 
             <PlatformLayout>
               <template #windows>
@@ -572,6 +583,23 @@ function selectVirtualDisplayLayout(v: unknown) {
                       </span>
                       <span class="mt-1 text-[11px] leading-snug opacity-70">
                         {{ $t('config.vulkan_hdr_layer_desc') }}
+                      </span>
+                    </div>
+                  </n-checkbox>
+                </div>
+              </template>
+              <template #linux>
+                <div
+                  v-if="virtualDisplayMode !== 'disabled'"
+                  class="mt-4 border-t border-dark/5 pt-4 dark:border-light/5"
+                >
+                  <n-checkbox v-model:checked="config.wayland_hdr_compatibility">
+                    <div class="flex flex-col">
+                      <span class="text-sm font-medium">
+                        {{ $t('config.wayland_hdr_compatibility') }}
+                      </span>
+                      <span class="mt-1 text-[11px] leading-snug opacity-70">
+                        {{ $t('config.wayland_hdr_compatibility_desc') }}
                       </span>
                     </div>
                   </n-checkbox>

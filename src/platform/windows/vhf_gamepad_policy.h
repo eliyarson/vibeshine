@@ -8,11 +8,74 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 // lib includes
 #include <libvirtualgamepad/protocol.h>
 
+namespace platf {
+
+  /**
+   * @brief The controller the VHF driver should present.
+   */
+  enum class vhf_profile_e {
+    automatic,  ///< Best available console profile, preferring Xbox Series on the XInput path.
+    xbox_series,
+    xbox_one,
+    dualshock4,
+    dualsense,
+    switch_pro
+  };
+
+}  // namespace platf
+
 namespace platf::vhf_gamepad {
+
+  enum class backend_e {
+    unavailable,
+    vigem,
+    vhf
+  };
+
+  /**
+   * @brief Selects the backend used by the Automatic gamepad setting.
+   * @details ViGEm remains preferred when usable. Vibeshine's VHF driver is the fallback when
+   *          ViGEmBus is absent or cannot be opened.
+   * @param vigem_available Whether a connection to ViGEmBus succeeded.
+   * @param vhf_available Whether Vibeshine's VHF driver exposes a usable controller profile.
+   * @return The selected backend, or `unavailable` when neither backend can create controllers.
+   */
+  [[nodiscard]] constexpr backend_e select_automatic_backend(
+    const bool vigem_available,
+    const bool vhf_available
+  ) noexcept {
+    if (vigem_available) {
+      return backend_e::vigem;
+    }
+    if (vhf_available) {
+      return backend_e::vhf;
+    }
+    return backend_e::unavailable;
+  }
+
+  /**
+   * @brief Chooses the VHF controller profile from the setting and client metadata.
+   * @details Explicit profile selections take precedence. Client-reported PlayStation, Xbox,
+   *          and Nintendo types win over motion/touchpad preferences, which apply to other pads.
+   * @param configured_gamepad The selected gamepad setting.
+   * @param client_type The client-reported controller type.
+   * @param client_capabilities The client-reported capability flags.
+   * @param motion_as_ds4 Whether motion sensors should select a PlayStation profile.
+   * @param touchpad_as_ds4 Whether a touchpad should select a PlayStation profile.
+   * @return The requested profile; `automatic` prefers the driver's Xbox Series XInput profile.
+   */
+  [[nodiscard]] vhf_profile_e select_desired_profile(
+    std::string_view configured_gamepad,
+    std::uint8_t client_type,
+    std::uint16_t client_capabilities,
+    bool motion_as_ds4,
+    bool touchpad_as_ds4
+  ) noexcept;
 
   /**
    * @brief Vibeshine's normalized controller state, copied field-for-field out of `gamepad_state_t`.
@@ -74,7 +137,11 @@ namespace platf::vhf_gamepad {
              has_rgb == other.has_rgb &&
              left_trigger == other.left_trigger &&
              right_trigger == other.right_trigger &&
-             has_triggers == other.has_triggers;
+             has_triggers == other.has_triggers &&
+             left_effect == other.left_effect &&
+             right_effect == other.right_effect &&
+             trigger_event_flags == other.trigger_event_flags &&
+             has_trigger_effects == other.has_trigger_effects;
     }
   };
 

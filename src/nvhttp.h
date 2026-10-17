@@ -69,6 +69,11 @@ namespace nvhttp {
   // the exact transport generation that created it.
   void notify_remote_input_transport_lost(std::string_view client_uuid, std::uint64_t generation);
   void notify_remote_monitor_released(std::string_view client_uuid, std::uint64_t generation);
+  void reconcile_remote_monitor_owners();
+  // Conservative ownership observation for automatic display recovery. Call
+  // under stream_lifecycle_mutex() so a fresh remote-role launch cannot enter
+  // between this check and a guarded display mutation.
+  bool has_remote_role_owner();
 
   class SunshineHTTPS: public SimpleWeb::HTTPS {
   public:
@@ -296,15 +301,16 @@ namespace nvhttp {
 
   /**
    * @brief Remove all paired clients.
+   * @return True only when the cleared machine pairing state was persisted.
    * @examples
    * nvhttp::erase_all_clients();
    * @examples_end
    */
-  void erase_all_clients();
+  bool erase_all_clients();
 
   /**
    * @brief Persist current nvhttp-related state (paired clients, update subsystem markers, etc.).
    * @note Exposed so subsystems (e.g. update) can trigger a save after mutating persisted fields.
    */
-  void save_state();
+  bool save_state();
 }  // namespace nvhttp

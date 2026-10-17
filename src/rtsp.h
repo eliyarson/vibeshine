@@ -34,6 +34,10 @@ namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
 
   struct launch_session_t {
+    // Pending Linux launches must keep the display awake before capture and
+    // until the active capture has acquired its own reference. Deliberately
+    // omitted from retained app/display-recovery snapshots.
+    std::shared_ptr<void> display_power_guard;
     struct resolution_override_t {
       int width;
       int height;
@@ -63,6 +67,8 @@ namespace rtsp_stream {
     int height;
     int fps;
     int gcmap;
+    bool gcpersist = false;
+    int playstation_gamepad_mask {};
     int appid;
 
     struct app_metadata_t {
@@ -97,12 +103,17 @@ namespace rtsp_stream {
     // in millihertz. fps remains the existing whole-number compatibility value.
     std::uint32_t client_display_refresh_millihz = 0;
     bool client_requests_virtual_display;
+    // A transport joining another client's running game cannot change host-wide stream settings.
+    bool secondary_game_client = false;
     // Present only when the client explicitly selected a virtual or physical display.
     std::optional<bool> client_virtual_display_override;
     bool virtual_display;
     bool normal_vdd_capacity_rejected = false;
     bool normal_vdd_identity_newly_reserved = false;
     std::uint64_t normal_vdd_identity_token = 0;
+    // Linux resumes retain the running app's display owner across TLS clients.
+    // client_uuid remains the authenticated transport identity.
+    std::string normal_vdd_owner_uuid;
     // Host/display resolution derived from a launch-time client override. The RTSP
     // negotiated viewport remains in width/height.
     std::optional<resolution_override_t> resolution_override;
@@ -113,6 +124,9 @@ namespace rtsp_stream {
     std::optional<config::video_t::dd_t::config_option_e> dd_config_option_override;
     std::optional<std::string> output_name_override;
     bool display_config_preapplied = false;
+    // Preserve startup-owned displays and deferred setup across app replacement,
+    // even when the lock screen prevented APPLY from completing.
+    bool display_config_preapply_attempted = false;
     std::array<std::uint8_t, 16> virtual_display_guid_bytes {};
     std::string virtual_display_device_id;
     std::optional<std::chrono::steady_clock::time_point> virtual_display_ready_since;
@@ -131,6 +145,8 @@ namespace rtsp_stream {
     std::optional<int> framegen_refresh_rate;
     std::optional<std::uint32_t> framegen_refresh_millihz;
     int framegen_refresh_multiplier = 1;
+    /// @brief framegen_refresh_millihz is the virtual display's own rate (VRR mode), not a stream multiple.
+    bool framegen_fixed_refresh = false;
     std::string frame_generation_provider;
     std::optional<int> lossless_scaling_target_fps;
     std::optional<int> lossless_scaling_rtss_limit;
@@ -139,18 +155,6 @@ namespace rtsp_stream {
     std::string rtsp_url_scheme;
     uint32_t rtsp_iv_counter;
     std::string client_cert;
-
-#ifdef _WIN32
-    enum class display_helper_gate_status_e : uint8_t {
-      proceed,  ///< Verified/ready (or no-op)
-      proceed_gaveup,  ///< Unknown/unavailable/timeout
-      abort_failed  ///< Verified failure (capture proceeds anyway; logged)
-    };
-
-    /// Soft gate: capture start waits (bounded) for the display helper's apply
-    /// verification so the first frames aren't grabbed mid-modeset.
-    std::shared_future<display_helper_gate_status_e> display_helper_gate;
-#endif
   };
 
   struct client_disconnect_result_t {
@@ -252,7 +256,8 @@ namespace rtsp_stream {
     std::string_view capture_mode,
     bool auto_capture_uses_wgc,
     bool auto_virtual_framegen_limiter,
-    int virtual_display_refresh_multiplier
+    int virtual_display_refresh_multiplier,
+    std::uint32_t virtual_display_fixed_refresh_millihz = 0
   ) {
     return framegen::make_stream_start_policy({
       .fps = session.fps,
@@ -268,6 +273,7 @@ namespace rtsp_stream {
       .auto_capture_uses_wgc = auto_capture_uses_wgc,
       .auto_virtual_framegen_limiter = auto_virtual_framegen_limiter,
       .virtual_display_refresh_multiplier = virtual_display_refresh_multiplier,
+      .virtual_display_fixed_refresh_millihz = virtual_display_fixed_refresh_millihz,
     });
   }
 

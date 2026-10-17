@@ -53,6 +53,7 @@ namespace config {
 
     int hevc_mode;
     int av1_mode;
+    bool pyrowave;  ///< Advertise PyroWave (bitStreamFormat 3) when the capture GPU can encode it.
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
 
@@ -149,10 +150,13 @@ namespace config {
     virtual_display_mode_e virtual_display_mode;
     virtual_display_layout_e virtual_display_layout;
 
+    int virtual_display_max_clients;  ///< Shared normal-game/Remote Monitor client identity limit (1..8).
+
     bool remote_monitor_mute_audio;  ///< Do not capture or transmit audio for Remote Monitor sessions.
     bool remote_monitor_disconnect_on_stream_end;  ///< Release a Remote Monitor when its RTSP stream ends.
     bool remote_monitor_disconnect_on_client_disconnect;  ///< Release a Remote Monitor when its paired client transport disconnects.
     bool remote_monitor_terminate_on_first_request;  ///< Let extra clients terminate the active game with one Terminate request.
+    bool remote_monitor_confirm_app_replacement;  ///< Require confirmation before an ungated launch replaces the active game.
 
     struct dd_t {
       struct workarounds_t {
@@ -234,6 +238,7 @@ namespace config {
       mode_remapping_t mode_remapping;
       workarounds_t wa;
       bool vulkan_hdr_layer;  ///< Register the Vulkan HDR implicit layer that exposes HDR surface formats on virtual displays. Disable to recover from Vulkan access violations in third-party apps.
+      bool wayland_hdr_compatibility;  ///< Opt in to native KDE/Wayland HDR launch environment compatibility for resolved HDR streams.
     } dd;
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
@@ -246,6 +251,7 @@ namespace config {
     std::string virtual_sink;
     bool stream;
     bool install_steam_drivers;
+    bool sink_capture_only;  ///< Capture the selected Windows audio sink without changing default outputs.
   };
 
   constexpr int ENCRYPTION_MODE_NEVER = 0;  // Never use video encryption, even if the client supports it
@@ -259,6 +265,7 @@ namespace config {
 
     int fec_percentage;
     int video_max_batch_size_kb;
+    int pyrowave_critical_fec_percentage;  ///< Parity on the PyroWave shards holding the coarsest wavelet level (at least 2 shards); 0 = none.
 
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;
@@ -295,6 +302,10 @@ namespace config {
     // When forcing DS5 emulation via Inputtino, randomize the virtual controller MAC
     // to avoid client-side config mixing when controllers are swapped.
     bool ds5_inputtino_randomize_mac;
+    // Apply native Sony audio endpoint compatibility to streamed Proton launches.
+    bool proton_dualsense_compatibility;
+    // Strength lift for streamed native actuator waveforms; 1.0 is unchanged.
+    double dualsense_haptics_gain;
 
     bool keyboard;
     bool mouse;
@@ -311,12 +322,15 @@ namespace config {
       enabled,
       disabled,
       legacy,
+      vrr,  ///< Fixed 1000 Hz virtual display.
     };
 
     bool enable {false};
 
-    // Provider selector. Linux uses MangoHUD; Windows uses RTSS or NVIDIA Control Panel.
-    // Supported values: "auto", "mangohud", "proton", "nvidia-control-panel", "rtss", "none".
+    // Provider selector. Linux defaults to Proton with a MangoHUD overlay;
+    // Windows defaults to RTSS or NVIDIA Control Panel.
+    // Supported values: "auto", "mangohud", "proton", "mangohud-proton",
+    // "nvidia-control-panel", "rtss", "none".
     std::string provider;
 
     // Optional FPS limit override in millihertz. 0 uses the stream's requested FPS.
@@ -326,6 +340,8 @@ namespace config {
     // configuration; 1-4 select MangoHUD's standard built-in presets.
     std::string mangohud_preset {"custom"};
     bool mangohud_always_show_graph {false};
+    // MangoHUD's own limiter timing. Early favors smooth pacing; late favors latency.
+    std::string mangohud_limiter_method {"late"};
 
     // When enabled, Sunshine forces the NVIDIA driver VSYNC setting to Off during streams when available.
     // When NVIDIA overrides are unavailable, the display helper falls back to the highest refresh rate instead.
@@ -334,6 +350,10 @@ namespace config {
 
     // Virtual-display capture policy. Enabled keeps the virtual display at a fixed 4x
     // refresh and lets WGC admit 2x desktop / 4x game frames without changing the mode.
+    // VRR holds the virtual display at a fixed 1000 Hz regardless of stream FPS, with the
+    // same WGC admission: DWM composes and WGC timestamps frames on the display's refresh
+    // grid, so 1000 Hz keeps every frame within 1 ms of when the game presented it for
+    // clients that pace playback from RTP timestamps.
     // Legacy uses a fixed 2x refresh; disabled leaves the automatic policy off.
     virtual_display_capture_mode_e virtual_display_capture_mode {
       virtual_display_capture_mode_e::enabled
@@ -344,7 +364,8 @@ namespace config {
     }
 
     [[nodiscard]] bool game_aware_virtual_display_refresh_enabled() const {
-      return virtual_display_capture_mode == virtual_display_capture_mode_e::enabled;
+      return virtual_display_capture_mode == virtual_display_capture_mode_e::enabled ||
+             virtual_display_capture_mode == virtual_display_capture_mode_e::vrr;
     }
 
     [[nodiscard]] int fixed_virtual_display_refresh_multiplier() const {
@@ -352,6 +373,15 @@ namespace config {
         return 2;
       }
       return virtual_display_capture_mode == virtual_display_capture_mode_e::enabled ? 4 : 1;
+    }
+
+    // Exact virtual-display refresh that replaces the multiplier; 0 when unused. VRR mode
+    // always uses it; Automatic uses it when the client requested VRR presentation
+    // (clientVrrRequested), because such clients pace playback from the RTP timestamps.
+    [[nodiscard]] std::uint32_t fixed_virtual_display_refresh_millihz(const bool client_vrr_requested = false) const {
+      const bool vrr = virtual_display_capture_mode == virtual_display_capture_mode_e::vrr ||
+                       (client_vrr_requested && virtual_display_capture_mode == virtual_display_capture_mode_e::enabled);
+      return vrr ? 1'000'000u : 0u;
     }
   };
 

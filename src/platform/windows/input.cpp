@@ -25,11 +25,12 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "vhf_gamepad.h"
+#include "dualsense_usbip_gamepad.h"
+#include "dualsense_usbip_gamepad_policy.h"
+#include "vhf_gamepad_policy.h"
 
 namespace platf {
   using namespace std::literals;
-
-  thread_local HDESK _lastKnownInputDesktop = nullptr;
 
   constexpr touch_port_t target_touch_port {
     0,
@@ -216,10 +217,17 @@ namespace platf {
   }
 
   class vigem_t {
+  private:
+    bool driver_available {false};
+
   public:
     // Set before init() so the ViGEmBus diagnostics can tell "no gamepad support at all" from
     // "a different driver is providing it".
     bool vhf_gamepad_available {false};
+
+    [[nodiscard]] bool available() const noexcept {
+      return driver_available;
+    }
 
     int init() {
       // Probe ViGEm during startup to see if we can successfully attach gamepads. The web UI exposes a
@@ -231,11 +239,12 @@ namespace platf {
         // present, ViGEmBus is simply not in use, and warning about it sends people chasing a
         // dependency they no longer need.
         if (vhf_gamepad_available) {
-          BOOST_LOG(info) << "ViGEmBus is not installed; gamepad emulation will use the Vibeshine virtual gamepad driver."sv;
+          BOOST_LOG(info) << "ViGEmBus is not installed; the Vibeshine virtual gamepad driver is available."sv;
         } else {
           BOOST_LOG(warning) << "ViGEmBus is not installed or running; gamepad emulation will be unavailable until installed."sv;
         }
       } else {
+        driver_available = true;
         vigem_disconnect(client.get());
       }
 
@@ -475,17 +484,20 @@ namespace platf {
   enum class gamepad_backend_e {
     none,
     vigem,
-    vhf
+    vhf,
+    usbip
   };
 
   struct input_raw_t {
     ~input_raw_t() {
       delete vigem;
       delete vhf;
+      delete usbip;
     }
 
     vigem_t *vigem;
     vhf_gamepad_t *vhf;
+    usbip_gamepad_t *usbip;
 
     // Slots are allocated one at a time, so both backends can own gamepads simultaneously.
     std::array<gamepad_backend_e, MAX_GAMEPADS> gamepad_backend {};
@@ -528,39 +540,17 @@ namespace platf {
 
   /**
    * @brief Chooses which controller the VHF driver should present.
-   * @details An explicit `vhf_ds4`/`vhf_ds5` selection is honoured as-is. Plain `vhf` reuses the
-   *          same client-type and motion/touchpad rules that already drive DualShock 4 selection
-   *          on ViGEm, so a PlayStation client gets a PlayStation pad without extra configuration.
    * @param metadata The client's reported gamepad capabilities.
    * @return The profile to request.
    */
   static vhf_profile_e vhf_desired_profile(const gamepad_arrival_t &metadata) {
-    if (config::input.gamepad == "vhf_ds5"sv) {
-      return vhf_profile_e::dualsense;
-    }
-    if (config::input.gamepad == "vhf_ds4"sv) {
-      return vhf_profile_e::dualshock4;
-    }
-    if (config::input.gamepad == "vhf_xbox"sv) {
-      return vhf_profile_e::xbox_series;
-    }
-    if (config::input.gamepad == "vhf_xbox_one"sv) {
-      return vhf_profile_e::xbox_one;
-    }
-    if (config::input.gamepad == "vhf_switch"sv) {
-      return vhf_profile_e::switch_pro;
-    }
-
-    if (metadata.type == LI_CTYPE_PS) {
-      return vhf_profile_e::dualsense;
-    }
-    if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-      return vhf_profile_e::dualsense;
-    }
-    if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-      return vhf_profile_e::dualsense;
-    }
-    return vhf_profile_e::automatic;
+    return vhf_gamepad::select_desired_profile(
+      config::input.gamepad,
+      metadata.type,
+      metadata.capabilities,
+      config::input.motion_as_ds4,
+      config::input.touchpad_as_ds4
+    );
   }
 
   /**
@@ -573,6 +563,10 @@ namespace platf {
     return nr >= 0 && nr < MAX_GAMEPADS && raw->gamepad_backend[nr] == gamepad_backend_e::vhf;
   }
 
+  static bool usbip_owns_gamepad(const input_raw_t *raw, int nr) {
+    return nr >= 0 && nr < MAX_GAMEPADS && raw->gamepad_backend[nr] == gamepad_backend_e::usbip;
+  }
+
   input_t input() {
     input_t result {new input_raw_t {}};
     auto &raw = *(input_raw_t *) result.get();
@@ -582,8 +576,11 @@ namespace platf {
     raw.vhf = new vhf_gamepad_t {};
     const bool vhf_available = raw.vhf->probe();
 
+    raw.usbip = new usbip_gamepad_t {};
+    const bool usbip_available = raw.usbip->probe();
+
     raw.vigem = new vigem_t {};
-    raw.vigem->vhf_gamepad_available = vhf_available;
+    raw.vigem->vhf_gamepad_available = vhf_available || usbip_available;
     if (raw.vigem->init()) {
       delete raw.vigem;
       raw.vigem = nullptr;
@@ -602,16 +599,16 @@ namespace platf {
    * @param i The `INPUT` struct to send.
    */
   void send_input(INPUT &i) {
-  retry:
-    auto send = SendInput(1, &i, sizeof(INPUT));
-    if (send != 1) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
-        goto retry;
-      }
-      BOOST_LOG(error) << "Couldn't send input"sv;
+    if (SendInput(1, &i, sizeof(INPUT)) == 1) {
+      return;
     }
+    // Desktop synchronization can repair a transition, but injection may also
+    // fail for other reasons (for example UIPI). Never pin the input worker in
+    // a retry loop while newly opened desktop handles keep changing value.
+    if (syncThreadDesktop() && SendInput(1, &i, sizeof(INPUT)) == 1) {
+      return;
+    }
+    BOOST_LOG(error) << "Couldn't send input"sv;
   }
 
   /**
@@ -624,16 +621,10 @@ namespace platf {
    * @return true if input was successfully injected.
    */
   bool inject_synthetic_pointer_input(input_raw_t *input, HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count) {
-  retry:
-    if (!input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
-        goto retry;
-      }
-      return false;
+    if (input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
+      return true;
     }
-    return true;
+    return syncThreadDesktop() && input->fnInjectSyntheticPointerInput(device, pointerInfo, count);
   }
 
   void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
@@ -649,10 +640,11 @@ namespace platf {
       // MOUSEEVENTF_VIRTUALDESK maps to the entirety of the desktop rather than the primary desktop
       MOUSEEVENTF_VIRTUALDESK;
 
-    // Note: x and y already include the display offset (offset_x/offset_y) from client_to_touchport(),
-    // so we must not add offset_x/offset_y again here to avoid double-offsetting on multi-monitor setups.
-    auto scaled_x = std::lround(x * ((float) target_touch_port.width / (float) touch_port.width));
-    auto scaled_y = std::lround(y * ((float) target_touch_port.height / (float) touch_port.height));
+    // Windows client_to_touchport() returns monitor-local coordinates. Add the
+    // capture offset, already relative to the virtual desktop origin, once before
+    // normalizing to the complete desktop used by MOUSEEVENTF_VIRTUALDESK.
+    auto scaled_x = std::lround((x + touch_port.offset_x) * ((float) target_touch_port.width / (float) touch_port.width));
+    auto scaled_y = std::lround((y + touch_port.offset_y) * ((float) target_touch_port.height / (float) touch_port.height));
 
     mi.dx = scaled_x;
     mi.dy = scaled_y;
@@ -1309,16 +1301,43 @@ namespace platf {
       return -1;
     }
 
-    if (vhf_gamepad_selected()) {
+    // Give every selected DualSense its audio function when the transport is
+    // installed, including controllers arriving through Desktop or Big Picture.
+    if (dualsense_usbip_gamepad::select_composite_dualsense(
+          config::input.gamepad,
+          vhf_desired_profile(metadata),
+          dualsense_usbip_gamepad::enabled(),
+          raw->usbip != nullptr && raw->usbip->available())) {
+      if (raw->usbip && raw->usbip->alloc(id, metadata, feedback_queue) == 0) {
+        raw->gamepad_backend[id.globalIndex] = gamepad_backend_e::usbip;
+        return 0;
+      }
+      BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not create the requested DualSense USB/audio controller";
+      return -1;
+    }
+
+    const bool vigem_available = raw->vigem != nullptr && raw->vigem->available();
+    const bool vhf_available = raw->vhf != nullptr && raw->vhf->available();
+    const bool automatic_vhf_fallback =
+      config::input.gamepad == "auto"sv &&
+      vhf_gamepad::select_automatic_backend(vigem_available, vhf_available) == vhf_gamepad::backend_e::vhf;
+
+    if (vhf_gamepad_selected() || automatic_vhf_fallback) {
       const auto desired = vhf_desired_profile(metadata);
 
-      if (raw->vhf) {
-        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will use the Vibeshine virtual gamepad driver"sv;
+      if (vhf_available) {
+        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will use the Vibeshine virtual gamepad driver"sv
+                        << (automatic_vhf_fallback ? " (automatic fallback)"sv : ""sv);
 
         if (raw->vhf->alloc(id, feedback_queue, desired) == 0) {
           raw->gamepad_backend[id.globalIndex] = gamepad_backend_e::vhf;
           return 0;
         }
+      }
+
+      if (automatic_vhf_fallback) {
+        BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the Vibeshine virtual gamepad driver"sv;
+        return -1;
       }
 
       // An explicit profile must not be replaced by an automatic/client-selected profile or by
@@ -1398,6 +1417,13 @@ namespace platf {
 
     const auto backend = raw->gamepad_backend[nr];
     raw->gamepad_backend[nr] = gamepad_backend_e::none;
+
+    if (backend == gamepad_backend_e::usbip) {
+      if (raw->usbip) {
+        raw->usbip->free(nr);
+      }
+      return;
+    }
 
     if (backend == gamepad_backend_e::vhf) {
       if (raw->vhf) {
@@ -1692,6 +1718,11 @@ namespace platf {
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
     auto raw = (input_raw_t *) input.get();
 
+    if (usbip_owns_gamepad(raw, nr)) {
+      raw->usbip->update(nr, gamepad_state);
+      return;
+    }
+
     if (vhf_owns_gamepad(raw, nr)) {
       raw->vhf->update(nr, gamepad_state);
       return;
@@ -1730,6 +1761,11 @@ namespace platf {
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
+
+    if (usbip_owns_gamepad(raw, touch.id.globalIndex)) {
+      raw->usbip->touch(touch.id.globalIndex, touch);
+      return;
+    }
 
     if (vhf_owns_gamepad(raw, touch.id.globalIndex)) {
       // Dropped when the slot's controller has no touchpad.
@@ -1845,6 +1881,11 @@ namespace platf {
   void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
     auto raw = (input_raw_t *) input.get();
 
+    if (usbip_owns_gamepad(raw, motion.id.globalIndex)) {
+      raw->usbip->motion(motion.id.globalIndex, motion);
+      return;
+    }
+
     if (vhf_owns_gamepad(raw, motion.id.globalIndex)) {
       // Dropped when the slot's controller has no motion sensors.
       raw->vhf->motion(motion.id.globalIndex, motion);
@@ -1886,6 +1927,11 @@ namespace platf {
    */
   void gamepad_battery(input_t &input, const gamepad_battery_t &battery) {
     auto raw = (input_raw_t *) input.get();
+
+    if (usbip_owns_gamepad(raw, battery.id.globalIndex)) {
+      raw->usbip->battery(battery.id.globalIndex, battery);
+      return;
+    }
 
     if (vhf_owns_gamepad(raw, battery.id.globalIndex)) {
       // Dropped when the slot's controller has no battery.
@@ -1977,6 +2023,7 @@ namespace platf {
         supported_gamepad_t {"vhf_xbox_one", false, ""},
         supported_gamepad_t {"vhf_ds4", false, ""},
         supported_gamepad_t {"vhf_ds5", false, ""},
+        supported_gamepad_t {"usbip_ds5", false, ""},
         supported_gamepad_t {"vhf_switch", false, ""},
       };
 
@@ -1984,15 +2031,18 @@ namespace platf {
     }
 
     auto raw = (input_raw_t *) input;
-    auto enabled = raw->vigem != nullptr;
+    auto enabled = raw->vigem != nullptr && raw->vigem->available();
     auto reason = enabled ? "" : "gamepads.vigem-not-available";
 
     auto vhf_enabled = raw->vhf != nullptr && raw->vhf->available();
     auto vhf_reason = vhf_enabled ? "" : "gamepads.vhf-not-available";
 
+    auto usbip_enabled = raw->usbip != nullptr && raw->usbip->available();
+    auto usbip_reason = usbip_enabled ? "" : "gamepads.usbip-not-available";
+
     // ds4 == ps4
     static std::vector gps {
-      supported_gamepad_t {"auto", true, reason},
+      supported_gamepad_t {"auto", enabled || vhf_enabled, enabled || vhf_enabled ? "" : reason},
       supported_gamepad_t {"x360", enabled, reason},
       supported_gamepad_t {"ds4", enabled, reason},
       supported_gamepad_t {"vhf", vhf_enabled, vhf_reason},
@@ -2000,13 +2050,14 @@ namespace platf {
       supported_gamepad_t {"vhf_xbox_one", vhf_enabled, vhf_reason},
       supported_gamepad_t {"vhf_ds4", vhf_enabled, vhf_reason},
       supported_gamepad_t {"vhf_ds5", vhf_enabled, vhf_reason},
+      supported_gamepad_t {"usbip_ds5", usbip_enabled, usbip_reason},
       supported_gamepad_t {"vhf_switch", vhf_enabled, vhf_reason}
     };
 
     // A gamepad type that is unavailable only because its backend is not installed is not
     // worth a warning when another backend is providing controllers; it is just an option the
     // user is not using.
-    const bool any_backend = enabled || vhf_enabled;
+    const bool any_backend = enabled || vhf_enabled || usbip_enabled;
     for (auto &[name, is_enabled, reason_disabled] : gps) {
       if (is_enabled) {
         continue;
@@ -2036,7 +2087,8 @@ namespace platf {
       vhf_gamepad_selected() && !vhf_gamepad_has_touchpad() &&
       (vhf_gamepad_is_xbox() ||
        (!config::input.motion_as_ds4 && !config::input.touchpad_as_ds4));
-    if (config::input.gamepad != "x360"sv && !vhf_without_touchpad) {
+    const bool composite_dualsense = config::input.gamepad == "usbip_ds5"sv || dualsense_usbip_gamepad::enabled();
+    if (composite_dualsense || (config::input.gamepad != "x360"sv && !vhf_without_touchpad)) {
       caps |= platform_caps::controller_touch;
     }
 

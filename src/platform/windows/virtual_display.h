@@ -5,6 +5,7 @@
 #include "src/platform/windows/virtual_display_policy.h"
 
 #include <chrono>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -24,7 +25,6 @@ namespace VDISPLAY {
     bool attempted = false;
     bool success = false;
     HRESULT association_status = E_NOTIMPL;
-    HRESULT default_status = E_NOTIMPL;
   };
 
   // Windows HDR calibration profiles are Advanced Color associations. These helpers use
@@ -38,6 +38,13 @@ namespace VDISPLAY {
     const std::wstring &monitor_device_path,
     const std::wstring &profile_name,
     bool system_wide
+  );
+  bool associate_hdr_profile(
+    const std::wstring &monitor_device_path,
+    const std::wstring &profile_name,
+    bool system_wide,
+    const std::function<bool(LSTATUS *)> &legacy_association,
+    LSTATUS *out_status = nullptr
   );
   advanced_color_profile_result_t remove_advanced_color_profile(
     const std::wstring &monitor_device_path,
@@ -84,6 +91,16 @@ namespace VDISPLAY {
     FAILED = -1,
     VERSION_INCOMPATIBLE = -2,
     WATCHDOG_FAILED = -3
+  };
+
+  // Identifies the driver whose status was most recently observed by the
+  // runtime. This is deliberately separate from the current config choice:
+  // changing the setting does not retroactively change an already-observed
+  // probe result.
+  enum class DRIVER_SELECTION {
+    UNKNOWN,
+    VIBESHINE,
+    SUDOVDA,
   };
 
   extern HANDLE VIRTUAL_DISPLAY_DRIVER_HANDLE;
@@ -135,7 +152,9 @@ namespace VDISPLAY {
     uint32_t base_fps_millihz = 0;
     bool framegen_refresh_active = false;
     int framegen_refresh_multiplier = 1;
-    bool hdr_requested = false;
+    // Unset preserves Windows' HDR setting, including during recovery.
+    // Explicit true/false requests HDR/SDR respectively.
+    std::optional<bool> hdr_requested = std::nullopt;
     std::string client_uid;
     std::string client_name;
     std::optional<std::string> hdr_profile;
@@ -152,6 +171,7 @@ namespace VDISPLAY {
     std::function<bool()> should_abort;
   };
 
+  // hdr_requested: nullopt leaves HDR unchanged; true enables it; false disables it.
   std::optional<VirtualDisplayCreationResult> createVirtualDisplay(
     const char *s_client_uid,
     const char *s_client_name,
@@ -163,7 +183,7 @@ namespace VDISPLAY {
     uint32_t base_fps_millihz = 0,
     bool framegen_refresh_active = false,
     int framegen_refresh_multiplier = 1,
-    bool hdr_requested = false,
+    std::optional<bool> hdr_requested = std::nullopt,
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false
@@ -207,6 +227,7 @@ namespace VDISPLAY {
   );
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
   bool is_virtual_display_output(const std::string &output_identifier);
+  std::optional<bool> is_any_managed_virtual_display_output(const std::string &output_identifier);
   bool is_virtual_display_selection(const std::string &output_identifier);
 
   uint64_t client_uuid_to_virtual_display_id(const GUID &client_guid);
@@ -229,6 +250,24 @@ namespace VDISPLAY {
     int height;
   };
 
+  enum class ensure_display_backend_e : std::uint8_t {
+    none,
+    sunshine,
+    sudovda,
+  };
+
+  struct TrackedDisplayCleanupTarget {
+    std::array<std::uint8_t, 16> guid_bytes {};
+    std::string device_id;
+    ensure_display_backend_e backend = ensure_display_backend_e::none;
+  };
+
+  // Snapshot exact in-process managed identities with their resolved driver
+  // lease device IDs. Targets without a resolved identity are omitted.
+  std::vector<TrackedDisplayCleanupTarget> tracked_display_cleanup_targets();
+  bool tracked_display_cleanup_target_matches(const TrackedDisplayCleanupTarget &target);
+  bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target);
+
   bool isVirtualDisplayDriverInstalled();
   std::vector<VirtualDisplayInfo> enumerateVirtualDisplays();
 
@@ -242,12 +281,6 @@ namespace VDISPLAY {
     request_retained,
     target_enumerated,
     target_ready,
-  };
-
-  enum class ensure_display_backend_e : std::uint8_t {
-    none,
-    sunshine,
-    sudovda,
   };
 
   struct ensure_display_result {

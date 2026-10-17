@@ -761,6 +761,8 @@ namespace display_device {
         .width = session.width, .height = session.height, .fps = session.fps,
         .enable_hdr = session.enable_hdr, .prefer_sdr_10bit = session.prefer_sdr_10bit, .force_sdr = session.force_sdr,
         .client_display_mode_override = session.client_display_mode_override,
+        // Keep the explicit client mode separate from automatic refresh
+        // promotion so it can retain priority over frame-generation policy.
         .client_display_refresh_millihz = session.client_display_refresh_millihz,
         .framegen_refresh_rate = session.framegen_refresh_rate,
         .framegen_refresh_millihz = session.framegen_refresh_millihz,

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <future>
 #include <list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -44,6 +45,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
+#include "pyrowave_host.h"
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
@@ -94,6 +96,13 @@ using namespace std::literals;
 namespace video {
 
   namespace {
+    void wait_before_display_retry(std::size_t &consecutive_failures) {
+      std::this_thread::sleep_for(policy::display_retry_delay(consecutive_failures));
+      if (consecutive_failures < std::numeric_limits<std::size_t>::max()) {
+        ++consecutive_failures;
+      }
+    }
+
     /**
      * @brief Check if we can allow probing for the encoders.
      * @return True if there should be no issues with the probing, false if we should prevent it.
@@ -124,62 +133,6 @@ namespace video {
 #endif
 
 #ifdef _WIN32
-    void wait_for_recent_display_apply_stability() {
-      constexpr auto kFallbackSettleWindow = std::chrono::milliseconds(1500);
-      constexpr auto kVerificationPollInterval = std::chrono::milliseconds(25);
-      // The helper re-applies HDR at 750/2500/5500ms after APPLY when its synchronous
-      // verification does not stick. Cover the 2500ms retry: past that, streaming SDR
-      // beats holding a black screen, and part of the point of waiting is to avoid a
-      // mid-stream SDR->HDR flip that costs some clients a full display mode-set.
-      constexpr auto kHdrReadyWindow = std::chrono::milliseconds(3000);
-
-      auto elapsed = std::chrono::milliseconds(display_helper_integration::ms_since_last_apply());
-
-      if (display_helper_integration::last_apply_requested_hdr()) {
-        const auto output_name = display_device::map_output_name(config::get_active_output_name());
-        if (platf::dxgi::is_hdr_active_for_output(output_name)) {
-          return;
-        }
-        if (elapsed >= kHdrReadyWindow) {
-          return;
-        }
-
-        BOOST_LOG(info) << "Display apply requested HDR; waiting up to "
-                        << (kHdrReadyWindow - elapsed).count()
-                        << "ms for the output to report HDR before starting capture";
-        while (elapsed < kHdrReadyWindow) {
-          std::this_thread::sleep_for(std::min(kVerificationPollInterval, kHdrReadyWindow - elapsed));
-          if (platf::dxgi::is_hdr_active_for_output(output_name)) {
-            BOOST_LOG(debug) << "Display output reported HDR active after "
-                             << display_helper_integration::ms_since_last_apply()
-                             << "ms; starting capture.";
-            return;
-          }
-          elapsed = std::chrono::milliseconds(display_helper_integration::ms_since_last_apply());
-        }
-
-        BOOST_LOG(warning) << "Display apply requested HDR but the output did not report HDR within "
-                           << kHdrReadyWindow.count() << "ms; starting capture in SDR.";
-        return;
-      }
-
-      if (elapsed >= kFallbackSettleWindow || display_helper_integration::last_apply_is_capture_stable()) {
-        return;
-      }
-
-      BOOST_LOG(info) << "Display topology recently changed; waiting up to "
-                      << (kFallbackSettleWindow - elapsed).count()
-                      << "ms for helper verification or display-settle fallback";
-      while (elapsed < kFallbackSettleWindow) {
-        if (display_helper_integration::last_apply_is_capture_stable()) {
-          BOOST_LOG(debug) << "Display topology verification completed; ending settle wait early.";
-          return;
-        }
-        std::this_thread::sleep_for(std::min(kVerificationPollInterval, kFallbackSettleWindow - elapsed));
-        elapsed = std::chrono::milliseconds(display_helper_integration::ms_since_last_apply());
-      }
-    }
-
     bool should_prefer_virtual_display() {
       if (platf::is_lock_screen_active() && VDISPLAY::has_active_physical_display()) {
         return false;
@@ -377,10 +330,13 @@ namespace video {
         BOOST_LOG(debug) << "Capture virtual display wait timed out after "
                          << std::chrono::duration_cast<std::chrono::milliseconds>(max_wait).count()
                          << "ms. desired='" << (pending_virtual_name.empty() ? std::string("(unresolved)") : pending_virtual_name)
-                         << "' active_output='" << config::get_active_output_name() << "'.";
+                         << "' active_output='" << config::get_active_output_name()
+                         << "'. Retrying without changing the capture target.";
         wait_start = {};
         pending_virtual_name.clear();
-        return true;
+        // A readiness timeout must not authorize capture of index zero (often
+        // a physical display). Return to the caller's cancellable retry loop.
+        return false;
       }
 
       return false;
@@ -745,6 +701,7 @@ namespace video {
       oss << "encoder=" << config::video.encoder
           << "|hevc=" << config::video.hevc_mode
           << "|av1=" << config::video.av1_mode
+          << "|pyrowave=" << (config::video.pyrowave ? 1 : 0)
           << "|amd_coder=" << config::video.amd.amd_coder
           << "|amd_ltr=" << config::video.amd.amd_ltr_frames
           << "|amd_queue=" << config::video.amd.amd_input_queue_size;
@@ -1144,6 +1101,7 @@ namespace video {
     YUV444_SUPPORT = 1 << 10,  ///< Encoder may support 4:4:4 chroma sampling depending on hardware
     ASYNC_TEARDOWN = 1 << 11,  ///< Encoder supports async teardown on a different thread
     FIXED_GOP_SIZE = 1 << 12,  ///< Use fixed small GOP size (encoder doesn't support on-demand IDR frames)
+    OWNER_THREAD_TEARDOWN = 1 << 13,  ///< Conversion resources require their current graphics context during destruction
   };
 
   class avcodec_encode_session_t: public encode_session_t {
@@ -1538,17 +1496,6 @@ namespace video {
     std::array<pending_timestamp_slot_t, 256> pending_timestamps {};
   };
 
-  // Sticky per-session HDR state, persists across capture reinits so a transient SDR
-  // display reading cannot downgrade an HDR stream's colorspace or poison its metadata.
-  struct hdr_latch_t {
-    // Set once the session has actually established HDR.
-    bool latched = false;
-    // Metadata captured while the display genuinely read HDR, reused during reinits
-    // where the display transiently reads SDR.
-    bool metadata_valid = false;
-    SS_HDR_METADATA metadata {};
-  };
-
   struct rtx_hdr_metadata_refresh_state_t {
     std::uint32_t observed_generation {0};
     int pending_peak_nits {0};
@@ -1567,7 +1514,6 @@ namespace video {
     config_t config;
     int frame_nr;
     void *channel_data;
-    hdr_latch_t hdr_latch;
     // Last HDR info raised to this session's client, used to suppress duplicates on reinit.
     std::optional<hdr_info_raw_t> last_hdr_info;
     rtx_hdr_metadata_refresh_state_t rtx_hdr_metadata_refresh;
@@ -1891,8 +1837,13 @@ namespace video {
     PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT | ASYNC_TEARDOWN  // flags
   };
 #elif !defined(__APPLE__)
+#if defined(__linux__)
+  encoder_t nvenc_legacy {
+    "nvenc_legacy"sv,
+#else
   encoder_t nvenc {
     "nvenc"sv,
+#endif
     std::make_unique<encoder_platform_formats_avcodec>(
   #ifdef _WIN32
       AV_HWDEVICE_TYPE_D3D11VA,
@@ -1988,15 +1939,17 @@ namespace video {
       "h264_nvenc"s,
     },
     PARALLEL_ENCODING
+#if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
+      | OWNER_THREAD_TEARDOWN
+#endif
   };
 #endif
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-  // Experimental native Linux NVENC encoder. The stable `nvenc` choice keeps
-  // using FFmpeg; this explicit backend talks directly to the Video Codec SDK
-  // and consumes the same CUDA NV12/P010 conversion surface.
-  encoder_t nvenc_experimental {
-    "nvenc_experimental"sv,
+  // Native Linux NVENC encoder. This is the preferred `nvenc` backend and
+  // consumes the same CUDA NV12/P010 conversion surface as the legacy path.
+  encoder_t nvenc {
+    "nvenc"sv,
     std::make_unique<encoder_platform_formats_nvenc>(
       platf::mem_type_e::cuda,
       platf::pix_fmt_e::nv12,
@@ -2013,7 +1966,7 @@ namespace video {
     {
       {}, {}, {}, {}, {}, {}, "h264_nvenc"s,
     },
-    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION
+    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | OWNER_THREAD_TEARDOWN
   };
 #endif
 
@@ -2505,6 +2458,9 @@ namespace video {
     },
     // RC buffer size will be set in platform code if supported
     LIMITED_GOP_SIZE | PARALLEL_ENCODING | NO_RC_BUF_LIMIT
+#if defined(__linux__) && defined(SUNSHINE_BUILD_VAAPI)
+      | OWNER_THREAD_TEARDOWN
+#endif
   };
 #endif
 
@@ -2645,11 +2601,16 @@ namespace video {
 #endif
 
   static const std::vector<encoder_t *> encoders {
-#ifndef __APPLE__
+#ifdef _WIN32
     &nvenc,
 #endif
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-    &nvenc_experimental,
+    &nvenc,
+    &nvenc_legacy,
+#elif defined(__linux__)
+    &nvenc_legacy,
+#elif !defined(_WIN32) && !defined(__APPLE__)
+    &nvenc,
 #endif
 #ifdef _WIN32
     &quicksync,
@@ -2672,6 +2633,7 @@ namespace video {
   static encoder_t *chosen_encoder;
   int active_hevc_mode;
   int active_av1_mode;
+  std::atomic_int active_pyrowave_mode {0};
   bool last_encoder_probe_supported_ref_frames_invalidation = false;
   std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};
   std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns {0};
@@ -2849,7 +2811,8 @@ namespace video {
     platf::mem_type_e dev_type,
     std::vector<std::string> &display_names,
     int &current_display_index,
-    const std::optional<std::string> &required_output = std::nullopt
+    const std::optional<std::string> &required_output = std::nullopt,
+    const bool log_failure = true
   ) {
     if (required_output && !required_output->empty()) {
       display_names = platf::display_names(dev_type);
@@ -2894,17 +2857,23 @@ namespace video {
       // name so the reinit loop targets the correct display.
       const auto ms_since_apply = display_helper_integration::ms_since_last_apply();
       if (ms_since_apply < 5000 && !output_name.empty()) {
-        BOOST_LOG(info) << "No displays found after reenumeration during topology change; "
-                        << "using configured output ["sv << output_name << "] instead of stale list"sv;
+        if (log_failure) {
+          BOOST_LOG(info) << "No displays found after reenumeration during topology change; "
+                          << "using configured output ["sv << output_name << "] instead of stale list"sv;
+        }
         display_names.clear();
         display_names.emplace_back(output_name);
       } else {
-        BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+        if (log_failure) {
+          BOOST_LOG(error) << "No displays were found after reenumeration; retrying with backoff."sv;
+        }
         display_names = std::move(old_display_names);
         return;
       }
 #else
-      BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+      if (log_failure) {
+        BOOST_LOG(error) << "No displays were found after reenumeration; retrying with backoff."sv;
+      }
       display_names = std::move(old_display_names);
       return;
 #endif
@@ -3000,6 +2969,7 @@ namespace video {
     std::vector<std::string> display_names;
     int display_p = -1;
     std::shared_ptr<platf::display_t> disp;
+    std::size_t display_retry_failures = 0;
 
     while (capture_ctx_queue->running()) {
       const auto &capture_config = capture_ctxs.front().config;
@@ -3011,7 +2981,8 @@ namespace video {
       }
 
       const auto required_output = capture_config.capture_source == capture_source_e::exact_output ? capture_config.capture_output : std::nullopt;
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output);
+      const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
+      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, log_display_retry);
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         capture_config.capture_source == capture_source_e::active_output ?
@@ -3019,7 +2990,7 @@ namespace video {
           video::policy::capture_selection_e::exact_output
       );
       if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
-        std::this_thread::sleep_for(50ms);
+        wait_before_display_retry(display_retry_failures);
         continue;
       }
 
@@ -3037,14 +3008,16 @@ namespace video {
         pending_switch_output.reset();
       }
 
-      BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
-                      << " output='" << display_names[display_p] << "'.";
+      if (log_display_retry) {
+        BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
+                        << " output='" << display_names[display_p] << "'.";
+      }
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
       if (disp) {
         break;
       }
 
-      std::this_thread::sleep_for(50ms);
+      wait_before_display_retry(display_retry_failures);
     }
 
     if (!disp) {
@@ -3213,19 +3186,22 @@ namespace video {
 
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
+      const bool event_driven_capture = disp->is_event_driven_capture();
 
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
-        bool new_context_needs_frame = false;
-        while (auto pending_context = capture_ctx_queue->pop(0ms)) {
-          auto new_context = std::move(*pending_context);
-          if (!frame_captured && new_context.images->running()) {
-            new_context_needs_frame = true;
+        if (event_driven_capture) {
+          bool new_context_needs_frame = false;
+          while (auto pending_context = capture_ctx_queue->pop(0ms)) {
+            auto new_context = std::move(*pending_context);
+            if (!frame_captured && new_context.images->running()) {
+              new_context_needs_frame = true;
+            }
+            capture_ctxs.emplace_back(std::move(new_context));
           }
-          capture_ctxs.emplace_back(std::move(new_context));
-        }
 
-        if (new_context_needs_frame) {
-          disp->request_refresh();
+          if (new_context_needs_frame) {
+            disp->request_refresh();
+          }
         }
 
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
@@ -3245,7 +3221,12 @@ namespace video {
         if (!capture_ctx_queue->running()) {
           return false;
         }
-        if (capture_ctxs.empty()) {
+
+        if (!event_driven_capture) {
+          while (auto pending_context = capture_ctx_queue->pop(0ms)) {
+            capture_ctxs.emplace_back(std::move(*pending_context));
+          }
+        } else if (capture_ctxs.empty()) {
           return false;
         }
 
@@ -3355,20 +3336,21 @@ namespace video {
               return;
             }
 
+            std::size_t display_retry_failures = 0;
             while (capture_ctx_queue->running()) {
               // Release the display before reenumerating displays, since some capture backends
               // only support a single display session per device/application.
               disp.reset();
 
-#ifdef _WIN32
-              // Verified helper results end this wait immediately. If verification is
-              // unavailable or fails, preserve the original fixed settling fallback.
-              wait_for_recent_display_apply_stability();
-#endif
-
               // Refresh display names since a display removal might have caused the reinitialization
               const auto required_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output);
+              refresh_displays(
+                encoder.platform_formats->dev_type,
+                display_names,
+                display_p,
+                required_output,
+                policy::should_log_display_retry(display_retry_failures)
+              );
 
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
                 capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
@@ -3376,7 +3358,7 @@ namespace video {
                   video::policy::capture_selection_e::exact_output
               );
               if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
-                std::this_thread::sleep_for(50ms);
+                wait_before_display_retry(display_retry_failures);
                 continue;
               }
 
@@ -3401,6 +3383,7 @@ namespace video {
               if (disp) {
                 break;
               }
+              wait_before_display_retry(display_retry_failures);
             }
             if (!disp) {
               return;
@@ -4502,7 +4485,6 @@ namespace video {
     platf::display_t &disp,
     const encoder_t &encoder,
     const config_t &config,
-    hdr_latch_t *hdr_latch,
     bool deferred_avcodec);
 
   void abandon_quarantined_session(
@@ -4599,15 +4581,15 @@ namespace video {
     std::unique_ptr<encode_session_t> session;
     bool hdr_metadata_valid = false;
     SS_HDR_METADATA hdr_metadata {};
-    hdr_latch_t hdr_latch {};
   };
+
+  bool destroy_legacy_amf_session_bounded(std::unique_ptr<encode_session_t> &session, std::string_view reason);
 
   std::optional<legacy_amf_session_bundle_t> make_legacy_amf_session_bounded(
     std::shared_ptr<platf::display_t> disp,
     const config_t &config,
     int width,
     int height,
-    hdr_latch_t *hdr_latch,
     std::chrono::steady_clock::time_point deadline,
     const initialization_cancel_t &cancelled,
     bool &operation_cancelled,
@@ -4637,8 +4619,7 @@ namespace video {
       return std::nullopt;
     }
 
-    auto local_latch = hdr_latch ? *hdr_latch : hdr_latch_t {};
-    auto base_device = make_encode_device(*disp, amdvce_ffmpeg, config, &local_latch, true);
+    auto base_device = make_encode_device(*disp, amdvce_ffmpeg, config, true);
     auto prepared_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(base_device));
     if (!prepared_device) {
       native_amf_lifecycle_gate.cancel_initialization();
@@ -4648,7 +4629,6 @@ namespace video {
     legacy_amf_session_bundle_t prepared_bundle;
     prepared_bundle.hdr_metadata_valid = prepared_device->hdr_metadata_valid;
     prepared_bundle.hdr_metadata = prepared_device->hdr_metadata;
-    prepared_bundle.hdr_latch = local_latch;
     auto display_lease = prepared_device->release_display_lease_for_initialization();
     auto handoff = std::make_shared<amf::lifecycle::worker_handoff_t<legacy_amf_session_bundle_t>>();
     std::thread initialization_thread;
@@ -4706,7 +4686,11 @@ namespace video {
     if (auto *legacy_session = dynamic_cast<avcodec_encode_session_t *>(bundle.session.get())) {
       legacy_session->restore_display_lease_after_initialization(std::move(display_lease));
     }
-    if (hdr_latch) *hdr_latch = bundle.hdr_latch;
+    if (cancelled()) {
+      operation_cancelled = true;
+      destroy_legacy_amf_session_bounded(bundle.session, "cancelled encoder initialization"sv);
+      return std::nullopt;
+    }
     return bundle;
   }
 
@@ -4819,7 +4803,7 @@ namespace video {
     std::unique_ptr<encode_session_t> prepared_session,
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
-    hdr_latch_t *hdr_latch,
+    hdr_info_t pending_hdr_info,
     void *channel_data,
     std::chrono::steady_clock::time_point initialization_deadline,
     initialization_cancel_t initialization_cancelled,
@@ -4842,7 +4826,7 @@ namespace video {
     }
 #endif
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-    if (!session && &encoder == &nvenc_experimental) {
+    if (!session && &encoder == &nvenc) {
       BOOST_LOG(error) << "NvEnc: native session initialization failed; refusing silent FFmpeg NVENC fallback"sv;
     }
 #endif
@@ -4873,6 +4857,14 @@ namespace video {
     // hang occurs, this thread may probably never exit, but it will allow
     // streaming to continue without requiring a full restart of Sunshine.
     auto fail_guard = util::fail_guard([session_encoder_flags, legacy_amf_session, &session, &force_sync_teardown, &reinit_event, shutdown_event] {
+      if (session_encoder_flags & OWNER_THREAD_TEARDOWN) {
+        // Linux GL conversion devices keep EGL current on this encoding
+        // thread. A watchdog worker cannot unregister their CUDA resources or
+        // delete their GL objects, even if we wait for that worker to finish.
+        std::lock_guard lock {encode_session_teardown_mutex};
+        session.reset();
+        return;
+      }
       const bool shutdown_teardown = shutdown_event && shutdown_event->peek();
       // A display reinit (resolution/HDR/colorspace change, e.g. alt-tabbing a game on a
       // virtual display) frees the shared capture surfaces this encoder's device has open.
@@ -5070,6 +5062,13 @@ namespace video {
       }
     }
 
+    if (initialization_cancelled()) {
+      force_sync_teardown = true;
+      return encode_run_result_e::completed;
+    }
+    session->request_idr_frame();
+    raise_hdr_info_if_changed(hdr_event, last_hdr_info, std::move(pending_hdr_info));
+
     encode_bootstrap_state_t bootstrap_state {.allow_placeholder_before_first_real = frame_nr <= 1};
 
     // Per-session encode-loop accounting. When several clients share one capture target, a
@@ -5108,7 +5107,8 @@ namespace video {
       //
       // If we have to reinit before we have received any captured frames, we will encode
       // the blank dummy frame just to let Moonlight know that we're alive.
-      const bool reinit_pending = reinit_event.peek() && frame_nr > 1;
+      // Capture can change before the first encoded packet too.
+      const bool reinit_pending = reinit_event.peek();
       if (shutdown_event->peek() || !images->running() || reinit_pending) {
         force_sync_teardown = reinit_pending;
         break;
@@ -5372,7 +5372,6 @@ namespace video {
     platf::display_t &disp,
     const encoder_t &encoder,
     const config_t &config,
-    hdr_latch_t *hdr_latch = nullptr,
     bool deferred_avcodec = false) {
     std::unique_ptr<platf::encode_device_t> result;
 
@@ -5383,7 +5382,7 @@ namespace video {
     }
 #endif
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-    if (&encoder == &nvenc_experimental && native_nvenc_runtime_quarantined.load(std::memory_order_acquire)) {
+    if (&encoder == &nvenc && native_nvenc_runtime_quarantined.load(std::memory_order_acquire)) {
       BOOST_LOG(error) << "NvEnc: native runtime is quarantined after an unsafe teardown; refusing to create another native session until host restart"sv;
       return nullptr;
     }
@@ -5398,24 +5397,6 @@ namespace video {
     const bool rtx_hdr_stream = config.rtx_hdr_active;
     hdr_display = hdr_display || rtx_hdr_stream;
 #endif
-
-    // HDR colorspace latch. A virtual display created for an HDR session can briefly
-    // re-enumerate as SDR during a capture reinit (the double-refresh / HDR-profile mode
-    // change that happens ~1s into a session momentarily drops the output to G22 8-bit).
-    // Without this guard the encoder gets rebuilt for an 8-bit SDR colorspace mid-session
-    // and streams SDR frames to an HDR client, which faults the client decoder
-    // ("decoder reported error") and tears the session down. Once an HDR-requested session
-    // has actually established HDR, keep the HDR colorspace for the rest of the session so a
-    // momentary SDR reading during a reinit can no longer downgrade the wire colorspace.
-    // (Genuinely-SDR sources never latch, because hdr_display is never true for them.)
-    if (config.dynamicRange > 0 && !config.prefer_sdr_10bit && !config.force_sdr && hdr_latch) {
-      if (hdr_display) {
-        hdr_latch->latched = true;
-      } else if (hdr_latch->latched) {
-        BOOST_LOG(info) << "Display momentarily reported SDR during reinit; keeping HDR colorspace for this HDR session.";
-        hdr_display = true;
-      }
-    }
 
     auto colorspace = colorspace_from_client_config(config, hdr_display);
 
@@ -5482,15 +5463,6 @@ namespace video {
 #endif
         if (display_is_hdr && disp.get_hdr_metadata(result->hdr_metadata)) {
           result->hdr_metadata_valid = true;
-          if (hdr_latch) {
-            hdr_latch->metadata = result->hdr_metadata;
-            hdr_latch->metadata_valid = true;
-          }
-        } else if (hdr_latch && hdr_latch->metadata_valid) {
-          // Latched HDR colorspace but the display transiently reads SDR; reuse the
-          // metadata captured when this session established HDR.
-          result->hdr_metadata = hdr_latch->metadata;
-          result->hdr_metadata_valid = true;
         } else {
           BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
         }
@@ -5518,7 +5490,7 @@ namespace video {
       bool legacy_cancelled = false;
       bool legacy_gate_contended = false;
       auto legacy = make_legacy_amf_session_bounded(
-        disp, ctx.config, img.width, img.height, &ctx.hdr_latch,
+        disp, ctx.config, img.width, img.height,
         initialization_deadline, initialization_cancelled,
         legacy_cancelled, legacy_gate_contended);
       if (legacy_cancelled || legacy_gate_contended) return std::nullopt;
@@ -5530,7 +5502,7 @@ namespace video {
     } else
 #endif
     {
-      encode_device = make_encode_device(*disp, encoder, ctx.config, &ctx.hdr_latch);
+      encode_device = make_encode_device(*disp, encoder, ctx.config);
       if (encode_device) {
         session_hdr_metadata_valid = encode_device->hdr_metadata_valid;
         session_hdr_metadata = encode_device->hdr_metadata;
@@ -5540,13 +5512,6 @@ namespace video {
 
     // absolute mouse coordinates require that the dimensions of the screen are known
     ctx.touch_port_events->raise(make_port(disp.get(), ctx.config));
-
-    // Update client with our current HDR stream state
-    hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
-    if (session_hdr_metadata_valid) {
-      hdr_info = std::make_unique<hdr_info_raw_t>(true, session_hdr_metadata);
-    }
-    raise_hdr_info_if_changed(ctx.hdr_events, ctx.last_hdr_info, std::move(hdr_info));
 
     if (!session) {
       session = make_encode_session(
@@ -5562,6 +5527,22 @@ namespace video {
       BOOST_LOG(error) << "Could not convert initial image"sv;
       return std::nullopt;
     }
+
+    if (initialization_cancelled()) {
+#ifdef _WIN32
+      if (&encoder == &amdvce_ffmpeg) destroy_legacy_amf_session_bounded(session, "cancelled encoder initialization"sv);
+      else
+#endif
+      destroy_encode_session_bounded(session, "cancelled encoder initialization"sv);
+      return std::nullopt;
+    }
+    session->request_idr_frame();
+    // Update client with our current HDR stream state
+    hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
+    if (session_hdr_metadata_valid) {
+      hdr_info = std::make_unique<hdr_info_raw_t>(true, session_hdr_metadata);
+    }
+    raise_hdr_info_if_changed(ctx.hdr_events, ctx.last_hdr_info, std::move(hdr_info));
 
     encode_session.bootstrap.allow_placeholder_before_first_real = ctx.frame_nr <= 1;
     encode_session.session = std::move(session);
@@ -5601,15 +5582,34 @@ namespace video {
         video::policy::capture_selection_e::process_preferred :
         video::policy::capture_selection_e::exact_output;
 
+    std::size_t display_retry_failures = 0;
     while (encode_session_ctx_queue.running()) {
-#ifdef _WIN32
-      // Verified helper results end this wait immediately. If verification is
-      // unavailable or fails, preserve the original fixed settling fallback.
-      wait_for_recent_display_apply_stability();
-#endif
+      // Admit queued peers before checking shutdown. A peer can disconnect
+      // while the first session is still waiting for its capture display.
+      while (auto pending_ctx = encode_session_ctx_queue.pop(0ms)) {
+        synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*pending_ctx)));
+      }
+      // Capture readiness may outlive the client. Release stopped sessions here
+      // rather than waiting for a display before acknowledging their shutdown.
+      std::erase_if(synced_session_ctxs, [](const auto &ctx) {
+        if (!ctx->shutdown_event->peek()) {
+          return false;
+        }
+        ctx->join_event->raise(true);
+        return true;
+      });
+      if (synced_session_ctxs.empty()) {
+        return encode_e::ok;
+      }
       // Refresh display names since a display removal might have caused the reinitialization
       const auto required_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output);
+      refresh_displays(
+        encoder.platform_formats->dev_type,
+        display_names,
+        display_p,
+        required_output,
+        policy::should_log_display_retry(display_retry_failures)
+      );
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
@@ -5617,7 +5617,7 @@ namespace video {
           video::policy::capture_selection_e::exact_output
       );
       if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
-        std::this_thread::sleep_for(50ms);
+        wait_before_display_retry(display_retry_failures);
         continue;
       }
 
@@ -5642,11 +5642,13 @@ namespace video {
       if (disp) {
         break;
       }
+      wait_before_display_retry(display_retry_failures);
     }
 
     if (!disp) {
       return encode_e::error;
     }
+    const bool event_driven_capture = disp->is_event_driven_capture();
 
     auto img = disp->alloc_img();
     if (!img || disp->dummy_img(img.get())) {
@@ -5663,6 +5665,7 @@ namespace video {
       synced_sessions.emplace_back(std::move(*synced_session));
     }
 
+    const auto bootstrap_image = img;
     auto ec = platf::capture_e::ok;
     while (encode_session_ctx_queue.running()) {
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
@@ -5672,11 +5675,12 @@ namespace video {
           return false;
         }
 
-        if (!frame_captured && encode_session_ctx_queue.peek()) {
+        if (!frame_captured && !img) img = bootstrap_image;
+        if (event_driven_capture && !frame_captured && encode_session_ctx_queue.peek()) {
           disp->request_refresh();
         }
 
-        while (frame_captured) {
+        while (!event_driven_capture || frame_captured) {
           auto encode_session_ctx = encode_session_ctx_queue.pop(0ms);
           if (!encode_session_ctx) break;
 
@@ -5703,6 +5707,9 @@ namespace video {
             }));
 
             if (synced_sessions.empty()) {
+              if (!event_driven_capture) {
+                return false;
+              }
               if (!encode_session_ctx_queue.wait_for_data(50ms)) {
                 return false;
               }
@@ -5880,6 +5887,187 @@ namespace video {
            ) == encode_e::reinit) {}
   }
 
+  /**
+   * @brief Stream colorspace and HDR info for a PyroWave session.
+   *
+   * Shares the source state and metadata lifetime of codec streams.
+   * RTX HDR is never active for PyroWave sessions (see rtsp.cpp).
+   */
+  sunshine_colorspace_t pyrowave_session_colorspace(platf::display_t &disp, const config_t &config, hdr_info_t &hdr_info) {
+    const bool display_is_hdr = disp.is_hdr();
+    bool hdr_display = display_is_hdr;
+
+    const auto colorspace = colorspace_from_client_config(config, hdr_display);
+
+    hdr_info = std::make_unique<hdr_info_raw_t>(false);
+    if (colorspace_is_hdr(colorspace)) {
+      SS_HDR_METADATA metadata {};
+      if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
+        hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
+      } else {
+        BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+      }
+    }
+
+    const auto color_coding = colorspace.colorspace == colorspace_e::bt2020    ? "HDR (Rec. 2020 + SMPTE 2084 PQ)" :
+                              colorspace.colorspace == colorspace_e::rec601    ? "SDR (Rec. 601)" :
+                              colorspace.colorspace == colorspace_e::rec709    ? "SDR (Rec. 709)" :
+                              colorspace.colorspace == colorspace_e::bt2020sdr ? "SDR (Rec. 2020)" :
+                                                                                 "unknown";
+    BOOST_LOG(info) << "Creating encoder [pyrowave]";
+    BOOST_LOG(info) << "Color coding: " << color_coding;
+    BOOST_LOG(info) << "Color depth: " << colorspace.bit_depth << "-bit";
+    BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
+    return colorspace;
+  }
+
+  /**
+   * @brief Encode loop of a PyroWave session (docs/pyrowave-protocol.md).
+   *
+   * PyroWave bypasses encoder_t: every frame is intra-coded, so IDR requests and
+   * reference frame invalidation need no action, and a bitrate change only moves the
+   * per-frame byte budget. When no new capture arrives within the minimum-FPS
+   * interval (by default a fifth of the stream rate), the last image is encoded again.
+   *
+   * @return true when the capture side is reinitializing and the session should
+   *         continue with the new display; false when the stream is over or the
+   *         encoder failed.
+   */
+  bool encode_run_pyrowave(
+    int &frame_nr,
+    safe::mail_t mail,
+    img_event_t images,
+    config_t &config,
+    std::shared_ptr<platf::display_t> disp,
+    const sunshine_colorspace_t &colorspace,
+    safe::signal_t &reinit_event,
+    void *channel_data,
+    hdr_info_t pending_hdr_info,
+    std::optional<hdr_info_raw_t> &last_hdr_info
+  ) {
+    pyrowave::host::session_params_t params;
+    params.width = config.width;
+    params.height = config.height;
+    params.yuv444 = config.chromaSamplingType == 1;
+    params.colorspace = colorspace;
+    params.framerate = config.framerate;
+    params.bitrate_kbps = config.bitrate;
+    params.framing = config.pyrowave_framing;
+    params.packetsize = config.packetsize;
+    params.critical_fec_percentage = config::stream.pyrowave_critical_fec_percentage;
+    params.min_parity_shards = config.pyrowave_min_parity_shards;
+    params.critical_fec = params.critical_fec_percentage > 0;
+
+    const int maximum_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
+    const int audio_control_reserve_kbps = std::max(0, maximum_wire_kbps - config.bitrate);
+
+    auto encoder = pyrowave::host::make_encoder(params, disp);
+    if (!encoder) {
+      BOOST_LOG(error) << "PyroWave: could not create the encoder for "sv << config.width << 'x' << config.height;
+      return false;
+    }
+    // Serialize GPU device destruction with the other encoders' teardown.
+    auto destroy_encoder = util::fail_guard([&encoder]() {
+      std::lock_guard lg {encode_session_teardown_mutex};
+      encoder.reset();
+    });
+
+    // Independent frames recover from packet loss on the next submission. Default
+    // to the negotiated cadence. With record FEC, image size stays bounded by
+    // that cadence's allowance and slower submissions leave room for parity.
+    const double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ?
+                                        std::min(config::video.minimum_fps_target, double(config.framerate)) :
+                                        double(config.framerate);
+    const std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
+
+    auto shutdown_event = mail->event<bool>(mail::shutdown);
+    auto packets = mail::man->queue<packet_t>(mail::video_packets);
+    auto idr_events = mail->event<bool>(mail::idr);
+    auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+    auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto bitrate_events = mail->event<int>(mail::dynamic_bitrate);
+
+    // Encoded until the first capture arrives, so the client sees the stream come up.
+    std::shared_ptr<platf::img_t> last_img = disp->alloc_img();
+    if (!last_img || disp->dummy_img(last_img.get())) {
+      BOOST_LOG(error) << "PyroWave: could not allocate the initial frame"sv;
+      return false;
+    }
+
+    std::vector<std::uint8_t> frame;
+    std::size_t critical_bytes = 0;
+    pyrowave::policy::detail_fec_controller_t detail_fec_controller(config.framerate);
+    while (true) {
+      // Capture can change before the first encoded packet too.
+      const bool reinit_pending = reinit_event.peek();
+      if (shutdown_event->peek() || !images->running() || reinit_pending) {
+        return reinit_pending && !shutdown_event->peek() && images->running();
+      }
+
+      std::optional<int> latest_bitrate;
+      while (bitrate_events->peek()) {
+        if (auto new_bitrate = bitrate_events->pop(0ms)) {
+          latest_bitrate = *new_bitrate;
+        }
+      }
+      if (latest_bitrate) {
+        config.client_requested_bitrate = std::clamp(*latest_bitrate, 0, maximum_wire_kbps);
+        config.bitrate = std::max(0, config.client_requested_bitrate - audio_control_reserve_kbps);
+        encoder->set_bitrate(config.bitrate);
+      }
+      if (idr_events->peek()) idr_events->pop();
+      if (invalidate_ref_frames_events->peek()) invalidate_ref_frames_events->pop();
+
+
+      std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+      if (auto img = images->pop(max_frametime)) {
+        if (!is_placeholder_capture_image(*img)) {
+          frame_timestamp = img->frame_timestamp;
+          host_processing_timestamp = img->host_processing_timestamp;
+        }
+        last_img = std::move(img);
+      } else if (!images->running()) {
+        return false;
+      }
+
+      const auto submitted_at = std::chrono::steady_clock::now();
+      encoder->on_frame(submitted_at);
+      const int result = encoder->encode(*last_img, frame, critical_bytes);
+      if (result < 0) {
+        BOOST_LOG(error) << "PyroWave: encoding failed; ending the video stream"sv;
+        return false;
+      }
+      if (result > 0) {
+        continue;
+      }
+
+      if (pending_hdr_info) raise_hdr_info_if_changed(hdr_event, last_hdr_info, std::move(pending_hdr_info));
+
+      const auto detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
+                                detail_fec_controller.observe(frame, submitted_at, config.bitrate) :
+                                pyrowave::policy::detail_fec_t {};
+      auto packet = std::make_unique<packet_raw_generic>(std::move(frame), frame_nr++, true);
+      frame = {};
+      packet->channel_data = channel_data;
+      packet->pyrowave_critical_bytes = critical_bytes;
+      packet->pyrowave_detail_fec_percentage = detail_fec.percentage;
+      packet->pyrowave_frame_wire_budget = detail_fec.frame_wire_budget;
+      packet->frame_timestamp = frame_timestamp;
+      packet->host_processing_timestamp = host_processing_timestamp;
+      packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
+      // Replace this session's pending frame when sending falls behind, without
+      // discarding frames belonging to other sessions.
+      packets->raise_latest(std::move(packet), [channel_data](const packet_t &pending) {
+        return pending->channel_data == channel_data;
+      });
+
+      // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
+      // This is useful for KVM switch scenarios where mouse may disappear during streaming
+      platf::enable_mouse_keys();
+    }
+  }
+
   void capture_async(
     safe::mail_t mail,
     config_t &config,
@@ -5911,9 +6099,7 @@ namespace video {
 
     int frame_nr = 1;
 
-    // Per-session HDR latch and last-raised HDR info, persisting across capture reinits
-    // so a transient SDR display reading cannot downgrade or re-signal an HDR stream.
-    hdr_latch_t hdr_latch;
+    // Suppress duplicate client HDR messages across capture reinitialization.
     std::optional<hdr_info_raw_t> last_hdr_info;
     rtx_hdr_metadata_refresh_state_t rtx_hdr_metadata_refresh;
 
@@ -5946,6 +6132,19 @@ namespace video {
         display = source_ctx.display_wp->lock();
       }
 
+      if (config.videoFormat == 3) {
+        hdr_info_t hdr_info;
+        const auto colorspace = pyrowave_session_colorspace(*display, config, hdr_info);
+
+        // absolute mouse coordinates require that the dimensions of the screen are known
+        touch_port_event->raise(make_port(display.get(), config));
+        if (!encode_run_pyrowave(frame_nr, mail, images, config, display, colorspace, source_ctx.reinit_event, channel_data, std::move(hdr_info), last_hdr_info)) {
+          // Shutdown, or an encoder failure: end the session either way.
+          return;
+        }
+        continue;
+      }
+
       auto *enc_ptr = chosen_encoder;
       if (!enc_ptr) {
         BOOST_LOG(error) << "No encoder available for async capture"sv;
@@ -5966,7 +6165,7 @@ namespace video {
 #ifdef _WIN32
       if (&encoder == &amdvce_ffmpeg) {
         auto legacy = make_legacy_amf_session_bounded(
-          display, config, display->width, display->height, &hdr_latch,
+          display, config, display->width, display->height,
           initialization_deadline, initialization_cancelled,
           initialization_was_cancelled, initialization_gate_contended);
         if (legacy) {
@@ -5977,7 +6176,7 @@ namespace video {
       } else
 #endif
       {
-        encode_device = make_encode_device(*display, encoder, config, &hdr_latch);
+        encode_device = make_encode_device(*display, encoder, config);
         if (encode_device) {
           session_hdr_metadata_valid = encode_device->hdr_metadata_valid;
           session_hdr_metadata = encode_device->hdr_metadata;
@@ -5990,7 +6189,7 @@ namespace video {
       }
 #endif
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-      if (!encode_device && !prepared_session && &encoder == &nvenc_experimental) {
+      if (!encode_device && !prepared_session && &encoder == &nvenc) {
         ++consecutive_encoder_initialization_failures;
         if (consecutive_encoder_initialization_failures >= 3) {
           BOOST_LOG(error) << "NvEnc: native device creation failed 3 times; ending the stream without changing encoder implementations"sv;
@@ -6016,13 +6215,8 @@ namespace video {
       // absolute mouse coordinates require that the dimensions of the screen are known
       touch_port_event->raise(make_port(display.get(), config));
 
-      // Update client with our current HDR stream state
-      hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
-      if (session_hdr_metadata_valid) {
-        hdr_info = std::make_unique<hdr_info_raw_t>(true, session_hdr_metadata);
-      }
-      raise_hdr_info_if_changed(hdr_event, last_hdr_info, std::move(hdr_info));
-
+      hdr_info_t pending_hdr_info = std::make_unique<hdr_info_raw_t>(false);
+      if (session_hdr_metadata_valid) pending_hdr_info = std::make_unique<hdr_info_raw_t>(true, session_hdr_metadata);
       const auto encode_result = encode_run(
         frame_nr,
         mail,
@@ -6033,7 +6227,7 @@ namespace video {
         std::move(prepared_session),
         source_ctx.reinit_event,
         session_encoder,
-        &hdr_latch,
+        std::move(pending_hdr_info),
         channel_data,
         initialization_deadline,
         initialization_cancelled,
@@ -6081,7 +6275,7 @@ namespace video {
         continue;
 #else
   #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-        if (&session_encoder == &nvenc_experimental) {
+        if (&session_encoder == &nvenc) {
           ++consecutive_encoder_initialization_failures;
           if (consecutive_encoder_initialization_failures >= 3) {
             BOOST_LOG(error) << "NvEnc: native session initialization failed 3 times; ending the stream without changing encoder implementations"sv;
@@ -6124,7 +6318,9 @@ namespace video {
     auto idr_events = mail->event<bool>(mail::idr);
 
     idr_events->raise(true);
-    if ((encoder->flags & PARALLEL_ENCODING) || config.capture_source != capture_source_e::active_output) {
+    // PyroWave sessions always run on the async path (see encode_run_pyrowave).
+    if ((encoder->flags & PARALLEL_ENCODING) || config.capture_source != capture_source_e::active_output ||
+        config.videoFormat == 3) {
       capture_async(std::move(mail), config, channel_data);
     } else {
       safe::signal_t join_event;
@@ -6196,7 +6392,7 @@ namespace video {
           bool legacy_cancelled = false;
           bool legacy_gate_contended = false;
           auto legacy = make_legacy_amf_session_bounded(
-            disp, config, disp->width, disp->height, nullptr,
+            disp, config, disp->width, disp->height,
             probe_deadline, []() { return false; },
             legacy_cancelled, legacy_gate_contended);
           if (legacy_cancelled || legacy_gate_contended) {
@@ -6217,20 +6413,16 @@ namespace video {
           return util::false_v<util::optional_t<int>>;
         }
         auto bounded_probe_teardown = util::fail_guard([&]() {
+          if (encoder.flags & OWNER_THREAD_TEARDOWN) {
+            // Apply the same context ownership rule during probes and live
+            // capture, including the FFmpeg CUDA and VAAPI conversion devices.
+            std::lock_guard lock {encode_session_teardown_mutex};
+            session.reset();
+            return;
+          }
 #ifdef _WIN32
           if (&encoder == &amdvce_ffmpeg) {
             destroy_legacy_amf_session_bounded(session, "probe"sv);
-            return;
-          }
-#endif
-#if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-          if (&encoder == &nvenc_experimental) {
-            // The native CUDA device owns an EGL context made current on this
-            // probe thread. EGL contexts cannot be handed to the generic
-            // bounded teardown worker while still current here, so release all
-            // GL/CUDA/NVENC resources synchronously on their owning thread.
-            std::lock_guard lock {encode_session_teardown_mutex};
-            session.reset();
             return;
           }
 #endif
@@ -6306,7 +6498,7 @@ namespace video {
 
       auto result = validate_once();
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-      if (&encoder == &nvenc_experimental && native_nvenc_runtime_quarantined.load(std::memory_order_acquire)) {
+      if (&encoder == &nvenc && native_nvenc_runtime_quarantined.load(std::memory_order_acquire)) {
         BOOST_LOG(error) << "NvEnc: native probe teardown was unsafe; rejecting the probe result and quarantining native NVENC until process restart"sv;
         return -1;
       }
@@ -6385,7 +6577,7 @@ namespace video {
       }
 #else
   #if defined(SUNSHINE_BUILD_CUDA)
-      if (&encoder == &nvenc_experimental && !required_adapter) {
+      if (&encoder == &nvenc && !required_adapter) {
         // Encoder capability probing does not need access to a scanout
         // framebuffer. A blank GL/CUDA source isolates the native API probe
         // from KMS privileges while the real stream still uses KMS capture.
@@ -6415,7 +6607,7 @@ namespace video {
     const bool cached_display_matches_required =
       !required_adapter || (cached_adapter && *cached_adapter == *required_adapter);
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-    const bool wants_native_nvenc_probe = &encoder == &nvenc_experimental && !required_adapter;
+    const bool wants_native_nvenc_probe = &encoder == &nvenc && !required_adapter;
     const bool cached_probe_kind_matches =
       cached_display_is_native_nvenc_probe == wants_native_nvenc_probe;
 #else
@@ -6547,60 +6739,72 @@ namespace video {
 
       const config_t generic_hdr_config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, 1, 1, 0};
 
-      // Reset the synthetic surface since we're switching from SDR to HDR.
-      // The D3D adapter remains exact while the fake source format changes to
-      // FP16, exercising the real 10-bit encoder conversion path.
-      cached_probe_display.reset();
-      reset_probe_display(generic_hdr_config);
-      if (!disp) {
-        return false;
+      // A capture backend can reject HDR entirely (stock Gamescope is SDR).
+      // Keep its successful SDR probes instead of failing the whole encoder
+      // when constructing an unsupported HDR capture surface.
+      if (disp->is_codec_supported(encoder.hevc.name, generic_hdr_config) ||
+          disp->is_codec_supported(encoder.av1.name, generic_hdr_config)) {
+        // Reset the synthetic surface since we're switching from SDR to HDR.
+        // The D3D adapter remains exact while the fake source format changes to
+        // FP16, exercising the real 10-bit encoder conversion path.
+        cached_probe_display.reset();
+        reset_probe_display(generic_hdr_config);
+        if (!disp) {
+          return false;
+        }
+        const auto hdr_probe_adapter = disp->capture_adapter_id();
+        if (required_adapter && (!hdr_probe_adapter || *hdr_probe_adapter != *required_adapter)) {
+          BOOST_LOG(error)
+            << "HDR encoder probe display did not initialize on its required adapter; refusing cross-adapter validation.";
+          return false;
+        }
+
+        auto test_hdr_and_yuv444 = [&](auto &flag_map, auto video_format) {
+          auto config = generic_hdr_config;
+          config.videoFormat = video_format;
+
+          if (!flag_map[encoder_t::PASSED]) {
+            return;
+          }
+
+          auto encoder_codec_name = encoder.codec_from_config(config).name;
+
+          flag_map[encoder_t::YUV444] = false;
+
+          // Test the mandatory HDR 4:2:0 path first. Some encoders support AV1/HEVC
+          // Main10 but reject optional 4:4:4, and that must not mask HDR support.
+          // Keep DYNAMIC_RANGE tentatively enabled while probing because validate_config()
+          // gates dynamicRange configs on the current codec capability bit.
+          config.chromaSamplingType = 0;
+          if (disp->is_codec_supported(encoder_codec_name, config) &&
+              validate_config(disp, encoder, config) >= 0) {
+            flag_map[encoder_t::DYNAMIC_RANGE] = true;
+          } else {
+            flag_map[encoder_t::DYNAMIC_RANGE] = false;
+            return;
+          }
+
+          // Test optional HDR 4:4:4 after 4:2:0 has already established HDR support.
+          config.chromaSamplingType = 1;
+          if ((encoder.flags & YUV444_SUPPORT) &&
+              disp->is_codec_supported(encoder_codec_name, config) &&
+              validate_config(disp, encoder, config) >= 0) {
+            flag_map[encoder_t::YUV444] = true;
+          }
+        };
+
+        // HDR is not supported with H.264. Don't bother even trying it.
+        encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
+
+        test_hdr_and_yuv444(encoder.hevc, 1);
+        test_hdr_and_yuv444(encoder.av1, 2);
+      } else {
+        encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
+        encoder.hevc[encoder_t::DYNAMIC_RANGE] = false;
+        encoder.av1[encoder_t::DYNAMIC_RANGE] = false;
+        encoder.hevc[encoder_t::YUV444] = false;
+        encoder.av1[encoder_t::YUV444] = false;
       }
-      const auto hdr_probe_adapter = disp->capture_adapter_id();
-      if (required_adapter && (!hdr_probe_adapter || *hdr_probe_adapter != *required_adapter)) {
-        BOOST_LOG(error)
-          << "HDR encoder probe display did not initialize on its required adapter; refusing cross-adapter validation.";
-        return false;
-      }
-
-      auto test_hdr_and_yuv444 = [&](auto &flag_map, auto video_format) {
-        auto config = generic_hdr_config;
-        config.videoFormat = video_format;
-
-        if (!flag_map[encoder_t::PASSED]) {
-          return;
-        }
-
-        auto encoder_codec_name = encoder.codec_from_config(config).name;
-
-        flag_map[encoder_t::YUV444] = false;
-
-        // Test the mandatory HDR 4:2:0 path first. Some encoders support AV1/HEVC
-        // Main10 but reject optional 4:4:4, and that must not mask HDR support.
-        // Keep DYNAMIC_RANGE tentatively enabled while probing because validate_config()
-        // gates dynamicRange configs on the current codec capability bit.
-        config.chromaSamplingType = 0;
-        if (disp->is_codec_supported(encoder_codec_name, config) &&
-            validate_config(disp, encoder, config) >= 0) {
-          flag_map[encoder_t::DYNAMIC_RANGE] = true;
-        } else {
-          flag_map[encoder_t::DYNAMIC_RANGE] = false;
-          return;
-        }
-
-        // Test optional HDR 4:4:4 after 4:2:0 has already established HDR support.
-        config.chromaSamplingType = 1;
-        if ((encoder.flags & YUV444_SUPPORT) &&
-            disp->is_codec_supported(encoder_codec_name, config) &&
-            validate_config(disp, encoder, config) >= 0) {
-          flag_map[encoder_t::YUV444] = true;
-        }
-      };
-
-      // HDR is not supported with H.264. Don't bother even trying it.
-      encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
-
-      test_hdr_and_yuv444(encoder.hevc, 1);
-      test_hdr_and_yuv444(encoder.av1, 2);
     }
 
     encoder.h264[encoder_t::VUI_PARAMETERS] = encoder.h264[encoder_t::VUI_PARAMETERS] && !config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
@@ -6618,6 +6822,31 @@ namespace video {
     }
     fg.disable();
     return true;
+  }
+
+  /**
+   * @brief Check whether PyroWave can encode on the capture adapter.
+   * @return The active_pyrowave_mode for this probe: 2 when available, else 1.
+   */
+  int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
+    if (!config::video.pyrowave) {
+      BOOST_LOG(info) << "PyroWave is disabled by configuration"sv;
+      return 1;
+    }
+#ifdef SUNSHINE_ENABLE_PYROWAVE
+    const auto started = std::chrono::steady_clock::now();
+    std::string detail;
+    const bool supported = pyrowave::host::probe(adapter, detail);
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
+    if (supported) {
+      BOOST_LOG(info) << "Found PyroWave encoder [Vulkan] (probe took "sv << elapsed.count() << " ms)"sv;
+      return 2;
+    }
+    BOOST_LOG(info) << "PyroWave is unavailable: "sv << detail;
+#else
+    (void) adapter;
+#endif
+    return 1;
   }
 
   int probe_encoders() {
@@ -6696,6 +6925,7 @@ namespace video {
     }
     const auto previous_active_hevc_mode = active_hevc_mode;
     const auto previous_active_av1_mode = active_av1_mode;
+    const auto previous_active_pyrowave_mode = active_pyrowave_mode.load();
     const auto previous_last_ref_frames_invalidation = last_encoder_probe_supported_ref_frames_invalidation;
     const auto previous_last_yuv444_for_codec = last_encoder_probe_supported_yuv444_for_codec;
     auto previous_encoder = chosen_encoder;
@@ -6703,6 +6933,7 @@ namespace video {
     auto restore_previous_probe_state = util::fail_guard([&]() {
       active_hevc_mode = previous_active_hevc_mode;
       active_av1_mode = previous_active_av1_mode;
+      active_pyrowave_mode = previous_active_pyrowave_mode;
       last_encoder_probe_supported_ref_frames_invalidation = previous_last_ref_frames_invalidation;
       last_encoder_probe_supported_yuv444_for_codec = previous_last_yuv444_for_codec;
     });
@@ -6710,10 +6941,8 @@ namespace video {
     auto encoder_list = encoders;
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
     const auto nvenc_selection_policy = nvenc::encoder_selection_policy(config::video.encoder);
-    // Native CUDA NVENC is opt-in until it has broad driver and capture-source
-    // coverage. Never let automatic probing select an experimental backend.
-    if (!nvenc_selection_policy.include_experimental) {
-      encoder_list.erase(std::remove(encoder_list.begin(), encoder_list.end(), &nvenc_experimental), encoder_list.end());
+    if (!nvenc_selection_policy.include_native) {
+      encoder_list.erase(std::remove(encoder_list.begin(), encoder_list.end(), &nvenc), encoder_list.end());
     }
 #endif
 #ifdef _WIN32
@@ -6793,7 +7022,7 @@ namespace video {
         BOOST_LOG(error) << "Couldn't find any working encoder matching ["sv << config::video.encoder << ']';
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
         if (nvenc_selection_policy.fail_closed) {
-          BOOST_LOG(error) << "Experimental native NVENC was explicitly selected; refusing automatic fallback to FFmpeg NVENC or another encoder"sv;
+          BOOST_LOG(error) << "Native NVENC was explicitly selected; refusing automatic fallback to legacy FFmpeg NVENC or another encoder"sv;
           return -1;
         }
 #endif
@@ -6939,6 +7168,9 @@ namespace video {
       active_av1_mode = encoder.av1[encoder_t::PASSED] ? (encoder.av1[encoder_t::DYNAMIC_RANGE] ? 3 : 2) : 1;
     }
 
+    // PyroWave does not use the selected encoder, only the capture adapter it validated on.
+    active_pyrowave_mode = probe_pyrowave(successful_probe_adapter ? successful_probe_adapter : required_adapter);
+
     const bool hevc_passed = encoder.hevc[encoder_t::PASSED];
     const bool hevc_hdr_supported = encoder.hevc[encoder_t::DYNAMIC_RANGE];
     const bool av1_passed = encoder.av1[encoder_t::PASSED];
@@ -6990,6 +7222,7 @@ namespace video {
     const advertised_encoder_capabilities_t successful_capabilities {
       .hevc_mode = active_hevc_mode,
       .av1_mode = active_av1_mode,
+      .pyrowave_mode = active_pyrowave_mode.load(),
       .yuv444_for_codec = last_encoder_probe_supported_yuv444_for_codec,
     };
     update_probe_cache(
@@ -7143,6 +7376,22 @@ namespace video {
   void end_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {
     capture_thread_ctx.capture_ctx_queue->stop();
 
+#ifdef _WIN32
+    {
+      // The queue cannot interrupt a WGC helper handshake already in progress.
+      // Notify this generation without entering the driver. Release the borrowed
+      // display before joining, so capture reinit can still drain its references.
+      std::shared_ptr<platf::display_t> display;
+      {
+        auto lock = capture_thread_ctx.display_wp.lock();
+        display = capture_thread_ctx.display_wp->lock();
+      }
+      if (auto *windows_display = dynamic_cast<platf::dxgi::display_base_t *>(display.get())) {
+        windows_display->request_capture_stop();
+      }
+    }
+#endif
+
     capture_thread_ctx.capture_thread.join();
   }
 
@@ -7162,6 +7411,8 @@ namespace video {
         return platf::mem_type_e::vaapi;
       case AV_HWDEVICE_TYPE_CUDA:
         return platf::mem_type_e::cuda;
+      case AV_HWDEVICE_TYPE_VULKAN:
+        return platf::mem_type_e::vulkan;
       case AV_HWDEVICE_TYPE_NONE:
         return platf::mem_type_e::system;
       case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:

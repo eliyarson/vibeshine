@@ -37,6 +37,13 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "pyrowave_protocol.h"
+#include "pyrowave_bandwidth.h"
+#if defined(_WIN32)
+  #include "platform/windows/misc.h"
+#elif defined(__linux__)
+  #include "platform/linux/routed_link.h"
+#endif
 #include "rtsp.h"
 #include "rtsp_pending_policy.h"
 #include "stream.h"
@@ -169,8 +176,11 @@ namespace rtsp_stream {
     // per-frame RTX HDR runtime still bypasses conversion while the foreground is
     // desktop or any non-matching app, so we can turn RTX HDR off without changing
     // WGC capture format or reinitializing the encoder.
+    // TrueHDR conversion lives in the avcodec/NVENC/AMF encode devices; the PyroWave
+    // encoder converts on its own device and has no SDR->HDR stage.
     config.rtx_hdr_active = config::runtime_config_override_enabled("rtx_hdr") &&
                             config::video.rtx_hdr.enabled &&
+                            config.videoFormat != pyrowave::protocol::BITSTREAM_FORMAT &&
                             config.dynamicRange > 0 &&
                             !config.prefer_sdr_10bit &&
                             !config.force_sdr;
@@ -184,6 +194,9 @@ namespace rtsp_stream {
   std::shared_ptr<launch_session_t> make_startup_launch_session_snapshot(const launch_session_t &source) {
     auto snapshot = std::make_shared<launch_session_t>();
 
+    // This snapshot feeds stream::session::alloc, so carry the pending hold
+    // across the handoff to active capture without an uninhibited gap.
+    snapshot->display_power_guard = source.display_power_guard;
     snapshot->id = source.id;
     snapshot->role = source.role;
     snapshot->role_generation = source.role_generation;
@@ -196,6 +209,7 @@ namespace rtsp_stream {
     snapshot->unique_id = source.unique_id;
     snapshot->client_uuid = source.client_uuid;
     snapshot->client_name = source.client_name;
+    snapshot->secondary_game_client = source.secondary_game_client;
     snapshot->device_name = source.device_name;
     snapshot->client_display_mode_override = source.client_display_mode_override;
     snapshot->client_display_refresh_millihz = source.client_display_refresh_millihz;
@@ -204,6 +218,8 @@ namespace rtsp_stream {
     snapshot->force_sdr = source.force_sdr;
     snapshot->client_vrr_requested = source.client_vrr_requested;
     snapshot->virtual_display = source.virtual_display;
+    snapshot->normal_vdd_identity_token = source.normal_vdd_identity_token;
+    snapshot->normal_vdd_owner_uuid = source.normal_vdd_owner_uuid;
     snapshot->virtual_display_guid_bytes = source.virtual_display_guid_bytes;
     snapshot->gen1_framegen_fix = source.gen1_framegen_fix;
     snapshot->gen2_framegen_fix = source.gen2_framegen_fix;
@@ -212,12 +228,10 @@ namespace rtsp_stream {
     snapshot->framegen_refresh_rate = source.framegen_refresh_rate;
     snapshot->framegen_refresh_millihz = source.framegen_refresh_millihz;
     snapshot->framegen_refresh_multiplier = source.framegen_refresh_multiplier;
+    snapshot->framegen_fixed_refresh = source.framegen_fixed_refresh;
     snapshot->frame_generation_provider = source.frame_generation_provider;
     snapshot->lossless_scaling_target_fps = source.lossless_scaling_target_fps;
     snapshot->lossless_scaling_rtss_limit = source.lossless_scaling_rtss_limit;
-#ifdef _WIN32
-    snapshot->display_helper_gate = source.display_helper_gate;
-#endif
 
     return snapshot;
   }
@@ -1271,6 +1285,7 @@ namespace rtsp_stream {
     ) {
       std::vector<std::shared_ptr<stream::session_t>> to_cleanup;
       bool removed_pending = false;
+      std::optional<std::array<std::uint8_t, 16>> removed_pending_virtual_display_guid_bytes;
       [[maybe_unused]] bool vulkan_hdr_layer_active = false;
       {
         std::lock_guard lock {pending_launches_mutex};
@@ -1279,6 +1294,13 @@ namespace rtsp_stream {
           const bool all_clients = client_uuid.empty();
           if (pending_policy::disconnect_scope_matches(pending->role, role, pending->client_uuid == client_uuid, all_clients) &&
               (!generation || pending->role_generation == *generation)) {
+            if (std::any_of(
+                  pending->virtual_display_guid_bytes.begin(),
+                  pending->virtual_display_guid_bytes.end(),
+                  [](const std::uint8_t byte) { return byte != 0; }
+                )) {
+              removed_pending_virtual_display_guid_bytes = pending->virtual_display_guid_bytes;
+            }
             it = pending_launches.erase(it);
             removed_pending = true;
           } else {
@@ -1309,6 +1331,19 @@ namespace rtsp_stream {
       for (auto &session : to_cleanup) {
         stream::session::stop(*session);
         stream::session::join(*session, lifecycle_lock_held);
+      }
+      if (removed_pending) {
+        std::unique_lock<std::mutex> lifecycle_lock {nvhttp::stream_lifecycle_mutex(), std::defer_lock};
+        if (!lifecycle_lock_held) {
+          lifecycle_lock.lock();
+        }
+        const stream::session::shared_runtime_finalize_context_t finalize_context {
+          .virtual_display_guid_bytes = removed_pending_virtual_display_guid_bytes,
+        };
+        (void) stream::session::finalize_shared_runtime_if_idle(
+          "rtsp_remote_role_pending_disconnect",
+          finalize_context
+        );
       }
       return removed_pending || !to_cleanup.empty();
     }
@@ -1637,6 +1672,12 @@ namespace rtsp_stream {
       ss << "a=rtpmap:98 AV1/90000"sv << std::endl;
     }
 
+    // PyroWave capability marker and bitstream version (docs/pyrowave-protocol.md).
+    if (video::active_pyrowave_mode >= 2) {
+      ss << pyrowave::protocol::DESCRIBE_RTPMAP << std::endl;
+      ss << pyrowave::protocol::DESCRIBE_BITSTREAM_ATTRIBUTE << pyrowave::protocol::BITSTREAM_ID << std::endl;
+    }
+
     if (!session->surround_params.empty()) {
       // If we have our own surround parameters, advertise them twice first
       ss << "a=fmtp:97 surround-params="sv << session->surround_params << std::endl;
@@ -1917,10 +1958,55 @@ namespace rtsp_stream {
       BOOST_LOG(info) << "Client requested VRR low-latency stream policy";
     }
 
+    const bool pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+    if (pyrowave_session) {
+      // Aurora's adaptive-FEC attribute or our record-framing feature bit selects
+      // record framing; other PyroWave clients get length-prefixed frames.
+      std::optional<std::uint32_t> pyrowave_features;
+      if (const auto it = args.find(pyrowave::protocol::ANNOUNCE_FEATURES); it != args.end()) {
+        pyrowave_features = (std::uint32_t) util::from_view(it->second);
+      }
+      const bool pyrowave_adaptive_fec = args.contains(pyrowave::protocol::ANNOUNCE_ADAPTIVE_FEC);
+      config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);
+      config.monitor.packetsize = config.packetsize;
+      config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
+      if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
+        const auto link_mbps = util::from_view(it->second);
+        if (link_mbps <= 0 || link_mbps > 400000) {
+          respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return false;
+        }
+        config.monitor.pyrowave_peer_link_bps = std::uint64_t(link_mbps) * 1'000'000;
+      }
+      if (const auto it = args.find("x-ss-video[0].pyrowavePaceMbps"sv); it != args.end()) {
+        const auto pace_mbps = util::from_view(it->second);
+        if (pace_mbps <= 0 || pace_mbps > 400000) {
+          respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return false;
+        }
+        config.monitor.pyrowave_peer_pace_bps = std::uint64_t(pace_mbps) * 1'000'000;
+      }
+      if (const auto it = args.find("x-ss-video[0].pyrowaveHybrid"sv); it != args.end() && it->second != "0"sv) {
+        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return false;
+      }
+      // Retired compression transports must not be negotiated as native framing.
+      if (const auto it = args.find("x-ss-video[0].pyrowaveCompression"sv); it != args.end() && it->second != "0"sv) {
+        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return false;
+      }
+      BOOST_LOG(info) << "Client requested PyroWave: framing="sv
+                      << (config.monitor.pyrowave_framing == pyrowave::policy::framing_e::records ? "records"sv : "length-prefixed"sv)
+                      << ", features="sv << pyrowave_features.value_or(0)
+                      << ", adaptiveFec="sv << (pyrowave_adaptive_fec ? "sent"sv : "absent"sv)
+                      << ", packetSize="sv << config.packetsize;
+    }
+
     const bool prefer_10bit_sdr = effective_10bit_sdr_requested(*session);
     const bool hevc_main10 = config.monitor.videoFormat == 1 && video::active_hevc_mode >= 3;
     const bool av1_main10 = config.monitor.videoFormat == 2 && video::active_av1_mode >= 3;
-    const bool supports_10bit_dynamic_range = hevc_main10 || av1_main10;
+    const bool pyrowave_10bit = pyrowave_session && video::active_pyrowave_mode >= 2;
+    const bool supports_10bit_dynamic_range = hevc_main10 || av1_main10 || pyrowave_10bit;
     config.monitor.force_sdr = session->force_sdr;
     if (prefer_10bit_sdr) {
       if (supports_10bit_dynamic_range) {
@@ -1933,12 +2019,36 @@ namespace rtsp_stream {
         BOOST_LOG(info) << "10-bit SDR is enabled for this client, but Main10 is unavailable; using 8-bit SDR encode";
       }
     } else if (config.monitor.dynamicRange == 0) {
-      if (session->enable_hdr && supports_10bit_dynamic_range) {
+      // A PyroWave bitstream does not carry its bit depth: the client sizes its planes
+      // from the profile it negotiated, so never upgrade an 8-bit PyroWave request.
+      if (session->enable_hdr && supports_10bit_dynamic_range && !pyrowave_session) {
         BOOST_LOG(info) << "RTSP ANNOUNCE requested SDR while launch HDR is enabled; using HDR 10-bit encode";
         config.monitor.dynamicRange = 1;
       }
     }
     apply_rtx_hdr_stream_policy(config.monitor);
+
+#if defined(_WIN32) || defined(__linux__)
+    if (pyrowave_session) {
+      boost::system::error_code local_ec, remote_ec;
+      const auto local = socket->sock.local_endpoint(local_ec);
+      const auto remote = socket->sock.remote_endpoint(remote_ec);
+      if (!local_ec && !remote_ec) {
+        const auto link_bps = pyrowave::bandwidth::pacing_link_bps(
+          platf::routed_link_bps(local.address(), remote.address()), config.monitor.pyrowave_peer_link_bps);
+        if (link_bps) {
+          const auto limit_kbps = static_cast<std::int64_t>(link_bps / 1000);
+          const auto requested = configuredBitrateKbps ? configuredBitrateKbps : config.monitor.bitrate;
+          configuredBitrateKbps = std::min<std::int64_t>(requested, limit_kbps);
+          if (configuredBitrateKbps < requested) {
+            BOOST_LOG(warning) << "PyroWave bandwidth capped at " << configuredBitrateKbps
+                               << " kbps for the routed wired link, including FEC and headers";
+          }
+        }
+      }
+    }
+
+#endif
 
     // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
@@ -1953,18 +2063,29 @@ namespace rtsp_stream {
 
       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
       // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      if (config::stream.fec_percentage <= 80) {
+      // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
+      // reserves its baseline parity and packet overhead in the per-frame budget.
+      if (config::stream.fec_percentage <= 80 && !pyrowave_session) {
         configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
       }
 
       // Adjust the bitrate to account for audio traffic bandwidth usage (capped at 20% reduction).
       // The bitrate per channel is 256 Kbps for high quality mode and 96 Kbps for normal quality.
       auto audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
-      configuredBitrateKbps -= std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
+      // Audio adds two parity packets for every four data packets. Include
+      // that fixed 50% FEC cost inside PyroWave's total wire budget too.
+      if (pyrowave_session) audioBitrateAdjustment = (audioBitrateAdjustment * 3 + 1) / 2;
+      configuredBitrateKbps -= pyrowave_session ? audioBitrateAdjustment :
+                                                   std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
 
       // Reduce it by another 500Kbps to account for A/V packet overhead and control data
       // traffic (capped at 10% reduction).
-      configuredBitrateKbps -= std::min((std::int64_t) 500, configuredBitrateKbps / 10);
+      configuredBitrateKbps -= pyrowave_session ? 500 : std::min((std::int64_t) 500, configuredBitrateKbps / 10);
+      if (pyrowave_session && configuredBitrateKbps <= 0) {
+        BOOST_LOG(warning) << "PyroWave bandwidth budget cannot accommodate audio and control overhead";
+        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return false;
+      }
 
       BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
       config.monitor.bitrate = (int) configuredBitrateKbps;
@@ -1979,6 +2100,13 @@ namespace rtsp_stream {
 
     if (config.monitor.videoFormat == 2 && video::active_av1_mode == 1) {
       BOOST_LOG(warning) << "AV1 is disabled, yet the client requested AV1"sv;
+
+      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return false;
+    }
+
+    if (pyrowave_session && video::active_pyrowave_mode < 2) {
+      BOOST_LOG(warning) << "PyroWave is disabled or unsupported, yet the client requested PyroWave"sv;
 
       respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return false;

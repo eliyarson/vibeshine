@@ -40,6 +40,8 @@
       </div>
     </section>
 
+    <VirtualDisplayRecovery v-if="displayRecoverySupported(configStore.metadata?.platform || '')" />
+
     <!-- Fatal startup errors moved into Version card to avoid layout shift -->
 
     <!-- Main Grid -->
@@ -511,6 +513,8 @@ import { ref, onMounted, computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { NCard, NAlert, useMessage, useDialog } from 'naive-ui';
 import ResourceCard from '@/ResourceCard.vue';
+import VirtualDisplayRecovery from '@/components/VirtualDisplayRecovery.vue';
+import { displayRecoverySupported } from '../../web/utils/displayRecovery';
 import ChangelogPanel from '@/components/ChangelogPanel.vue';
 import PlayniteReinstallButton from '@/components/PlayniteReinstallButton.vue';
 import VibeshineVersion, { GitHubRelease } from '@/sunshine_version';
@@ -546,6 +550,7 @@ const commit = ref('');
 const installedIsPrerelease = ref(false);
 // ViGEm health
 const vigemInstalled = ref<boolean | null>(null);
+const vigemRequired = ref<boolean | null>(null);
 const vigemVersion = ref('');
 // Vulkan HDR layer health (Windows only)
 const vulkanHdrLayer = ref<{ installed: boolean; enabled: boolean } | null>(null);
@@ -560,6 +565,7 @@ if (typeof window !== 'undefined') {
 // Playnite extension status
 type PlayniteStatus = {
   installed: boolean | null;
+  legacy_plugin?: boolean;
   active: boolean;
   extensions_dir?: string;
   installed_version?: string;
@@ -753,15 +759,19 @@ async function runVersionChecks() {
         const r = await http.get('/api/health/vigem', { validateStatus: () => true });
         if (r.status === 200 && r.data) {
           vigemInstalled.value = !!r.data.installed;
+          vigemRequired.value = typeof r.data.required === 'boolean' ? r.data.required : null;
           vigemVersion.value = r.data.version || '';
         } else {
           vigemInstalled.value = null;
+          vigemRequired.value = null;
         }
       } else {
         vigemInstalled.value = null;
+        vigemRequired.value = null;
       }
     } catch (e) {
       vigemInstalled.value = null;
+      vigemRequired.value = null;
     }
     await refreshVulkanHdrLayerStatus(plat);
     await refreshCrashDumpStatus(plat);
@@ -1124,7 +1134,12 @@ const showCrashDumpBanner = computed(() => {
 const showVigemBanner = computed(() => {
   const plat = (configStore.metadata?.platform || '').toLowerCase();
   const controllerEnabled = (configStore.config as any)?.controller === 'enabled';
-  return plat === 'windows' && controllerEnabled && vigemInstalled.value === false;
+  return (
+    plat === 'windows' &&
+    controllerEnabled &&
+    vigemInstalled.value === false &&
+    vigemRequired.value !== false
+  );
 });
 
 const showVulkanHdrLayerBanner = computed(() => {
@@ -1144,7 +1159,7 @@ const showGoldenSnapshotOutOfDateBanner = computed(() => {
 });
 
 const playniteUpdateAvailable = computed(() => {
-  return !!(playnite.value && playnite.value.installed && playnite.value.update_available);
+  return !!(playnite.value && playnite.value.update_available);
 });
 
 const playniteApps = computed(() => getAppsSnapshot().filter((app) => isPlayniteApp(app)));
@@ -1157,7 +1172,12 @@ const hasPlayniteFullscreenApp = computed(() => {
 const showPlayniteMissingPluginBanner = computed(() => {
   const plat = (configStore.metadata?.platform || '').toLowerCase();
   if (plat !== 'windows') return false;
-  if (!playnite.value || playnite.value.active === true || playnite.value.installed !== false)
+  if (
+    !playnite.value ||
+    playnite.value.active === true ||
+    playnite.value.installed !== false ||
+    playnite.value.legacy_plugin === true
+  )
     return false;
   return playniteAutoSyncedAppsCount.value > 0 || hasPlayniteFullscreenApp.value;
 });

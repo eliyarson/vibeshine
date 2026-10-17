@@ -35,6 +35,10 @@ namespace platf::game_activity {
 }
 
 namespace platf::dxgi {
+  namespace present_timing {
+    class capture_stamper_t;
+  }
+
   extern const char *format_str[];
 
   // Add D3D11_CREATE_DEVICE_DEBUG here to enable the D3D11 debug runtime.
@@ -200,13 +204,12 @@ namespace platf::dxgi {
     bool visible;
   };
 
+  class display_output_monitor_t;
+
   class display_base_t: public display_t {
   public:
-    enum class output_refresh_e {
-      refreshed,
-      retry_later,
-      structural_change,
-    };
+    display_base_t();
+    ~display_base_t() override;
 
     int init(
       const ::video::config_t &config,
@@ -217,8 +220,10 @@ namespace platf::dxgi {
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
     void prepare_for_reinit() override;
+    // A teardown notification only; derived implementations must not block.
+    virtual void request_capture_stop() noexcept {}
+
     std::optional<adapter_id_t> capture_adapter_id() const override;
-    output_refresh_e refresh_output_after_nonstructural_change();
 
     factory1_t factory;
     adapter_t adapter;
@@ -228,10 +233,11 @@ namespace platf::dxgi {
     DXGI_RATIONAL display_refresh_rate {0, 1};
     int display_refresh_rate_rounded {};
     DXGI_OUTPUT_DESC captured_output_desc {};
+    DXGI_OUTPUT_DESC1 captured_color_desc {};
+    std::unique_ptr<display_output_monitor_t> output_monitor;
     LUID captured_adapter_luid {};
     bool captured_hdr_state {false};
     bool captured_hdr_state_valid {false};
-    bool refresh_only_changes_supported {false};
     std::shared_ptr<platf::game_activity::refresh_target_t> game_refresh_target;
 
     DXGI_MODE_ROTATION display_rotation = DXGI_MODE_ROTATION_UNSPECIFIED;
@@ -470,6 +476,7 @@ namespace platf::dxgi {
      * Cleans up resources and IPC session associated with the WGC IPC VRAM display backend.
      */
     ~display_wgc_ipc_vram_t() override;
+    void request_capture_stop() noexcept override;
 
     /**
      * @brief Factory method to create a WGC IPC VRAM display instance or fallback.
@@ -541,6 +548,7 @@ namespace platf::dxgi {
     std::shared_ptr<platf::img_t> _last_cached_frame;
     std::chrono::steady_clock::time_point _wgc_stall_start {};  ///< Start of the current frame-wait stall (zero when frames are flowing).
     std::chrono::steady_clock::time_point _last_secure_desktop_probe {};  ///< Last secure-desktop probe performed during a stall.
+    std::shared_ptr<present_timing::capture_stamper_t> _present_stamper;  ///< Refines composition-quantized RTP timestamps at send time.
   };
 
   class display_wgc_ipc_ram_t: public display_ram_t {
@@ -556,6 +564,7 @@ namespace platf::dxgi {
      * Cleans up resources associated with the WGC IPC RAM display backend.
      */
     ~display_wgc_ipc_ram_t() override;
+    void request_capture_stop() noexcept override;
 
     /**
      * @brief Factory method to create a WGC IPC RAM display instance or fallback.
@@ -643,6 +652,11 @@ namespace platf::dxgi {
      * @brief Last secure-desktop probe performed during a stall.
      */
     std::chrono::steady_clock::time_point _last_secure_desktop_probe {};
+
+    /**
+     * @brief Refines composition-quantized RTP timestamps at send time.
+     */
+    std::shared_ptr<present_timing::capture_stamper_t> _present_stamper;
   };
 
   /**
@@ -692,14 +706,5 @@ namespace platf::dxgi {
   // Type aliases for WGC data structures
   using shared_handle_data_t = platf::dxgi::shared_handle_data_t;
   using config_data_t = platf::dxgi::config_data_t;
-
-  /**
-   * @brief Check whether HDR is currently active on an output, without creating a capture device.
-   * @details Uses the same DXGI colorspace predicate as display_base_t::is_hdr(), so a caller that
-   *          waits on this will reach the same conclusion the capture path does. Cheap enough to poll.
-   * @param output_name GDI display name (e.g. `\\.\DISPLAY1`). Empty matches any attached output.
-   * @return true if the matched output reports the HDR10 colorspace.
-   */
-  bool is_hdr_active_for_output(const std::string &output_name);
 
 }  // namespace platf::dxgi
